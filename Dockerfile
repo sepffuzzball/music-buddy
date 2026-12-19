@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # IMG-01: build the frontend in a Node stage, run in a slim Python stage.
-FROM node:24-trixie-slim AS frontend-build
+FROM node:25-trixie-slim AS frontend-build
 WORKDIR /src/frontend
 
 COPY frontend/package.json frontend/package-lock.json ./
