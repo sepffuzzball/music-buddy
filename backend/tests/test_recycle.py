@@ -155,7 +155,13 @@ def test_reconcile_marks_done_when_crash_after_rename_before_done(
 
     assert not source.exists()
     entries = list((library / ".recycle").iterdir())
-    destination = next(entry for entry in entries if not entry.name.endswith(".json"))
+    data = [
+        entry
+        for entry in entries
+        if entry.name != recycle.LOCK_NAME and not entry.name.endswith(".json")
+    ]
+    assert len(data) == 1
+    destination = data[0]
     manifest_path = destination.with_name(destination.name + ".json")
     assert destination.read_bytes() == b"audio-bytes"
     assert json.loads(manifest_path.read_text(encoding="utf-8"))["state"] == "moving"
@@ -186,7 +192,13 @@ def test_rollback_restore_is_no_clobber_when_source_recreated(
 
     assert source.read_bytes() == b"new-audio"
     entries = list((library / ".recycle").iterdir())
-    destination = next(entry for entry in entries if not entry.name.endswith(".json"))
+    data = [
+        entry
+        for entry in entries
+        if entry.name != recycle.LOCK_NAME and not entry.name.endswith(".json")
+    ]
+    assert len(data) == 1
+    destination = data[0]
     assert destination.read_bytes() == b"old-audio"
     manifest_path = destination.with_name(destination.name + ".json")
     assert json.loads(manifest_path.read_text(encoding="utf-8"))["state"] == "moving"
