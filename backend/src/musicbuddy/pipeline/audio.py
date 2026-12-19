@@ -6,31 +6,50 @@ import ctypes
 import errno
 import hashlib
 import json
+import logging
 import os
+import re
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from mutagen.flac import FLAC, Picture
 
 from musicbuddy.core import recycle
+from musicbuddy.core.fsutil import fsync_directory
+
+logger = logging.getLogger(__name__)
 
 LOSSLESS_CODECS = frozenset({"flac", "alac"})
 DEFAULT_TOOL_TIMEOUT = 600.0
 _AT_FDCWD = -100
 _RENAME_NOREPLACE = 1
 _RENAME_EXCHANGE = 2
+_UNSUPPORTED_RENAME_ERRNOS = frozenset(
+    {errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP}
+)
+_CHMOD_TOLERATED_ERRNOS = frozenset(
+    {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP}
+)
+_OP_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
+_REPLACE_MARKER_NAME = ".mb-replace-op"
 
 
 class AudioProcessingError(RuntimeError):
     """Raised when tooling fails or audio fails a lossless verification check."""
+
+
+class ReplaceRecoveryConflict(RuntimeError):
+    """Raised when an interrupted album replacement cannot be recovered safely."""
 
 
 def _absolute(path: Path) -> Path:
@@ -386,12 +405,39 @@ def patch_flac_tags(
     audio.save()
 
 
+def _set_fd_mode(fd: int, mode: int, label: Path) -> None:
+    try:
+        os.fchmod(fd, mode)
+    except OSError as exc:
+        if exc.errno not in _CHMOD_TOLERATED_ERRNOS:
+            raise
+        logger.warning(
+            "could not set permissions on %s; the filesystem manages them",
+            label,
+        )
+
+
 def _write_cover_file(target: Path, cover: bytes) -> None:
     _, name = _cover_mime(cover)
     cover_path = target.parent / name
     temp_cover = target.parent / f".{name}.{uuid.uuid4().hex}.tmp"
     try:
-        temp_cover.write_bytes(cover)
+        try:
+            cover_mode = stat.S_IMODE(os.stat(cover_path).st_mode)
+        except FileNotFoundError:
+            cover_mode = 0o644
+        fd = os.open(temp_cover, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            _set_fd_mode(fd, cover_mode, temp_cover)
+            offset = 0
+            while offset < len(cover):
+                written = os.write(fd, cover[offset:])
+                if written <= 0:
+                    raise OSError(errno.EIO, "Short write while writing cover")
+                offset += written
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         os.replace(temp_cover, cover_path)
     finally:
         if temp_cover.exists():
@@ -429,12 +475,19 @@ def process_track(
 
     parent_existed = target.parent.exists()
     target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        temp_mode = stat.S_IMODE(os.stat(target).st_mode)
+    except FileNotFoundError:
+        temp_mode = 0o644
     fd, temp_name = tempfile.mkstemp(
         prefix=f".{target.name}.", suffix=".flac.tmp", dir=str(target.parent)
     )
-    os.close(fd)
     temp_path = _absolute(Path(temp_name))
     try:
+        try:
+            _set_fd_mode(fd, temp_mode, temp_path)
+        finally:
+            os.close(fd)
         encode_args = ["-c:a", "copy"] if codec == "flac" else ["-c:a", "flac"]
         if codec == "alac":
             encode_args += ["-compression_level", "8"]
@@ -522,20 +575,82 @@ def _run_rsgain(staged: Path) -> None:
         raise AudioProcessingError(f"rsgain failed: {detail}")
 
 
+def copy_tree_data(
+    source: Path,
+    destination: Path,
+    *,
+    ignore: Callable[[str, list[str]], set[str]] | None = None,
+) -> None:
+    """Copy a directory tree's file contents without copying any metadata."""
+    source = Path(source)
+    destination = Path(destination)
+    if source.is_symlink():
+        raise ValueError(f"Symlinks are not supported in album tree: {source}")
+    if not source.exists():
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(source))
+    if not source.is_dir():
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(source))
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    destination.mkdir(parents=True, exist_ok=True)
+    for current, dirs, files in os.walk(
+        source,
+        topdown=True,
+        onerror=raise_walk_error,
+        followlinks=False,
+    ):
+        current_path = Path(current)
+        relative = current_path.relative_to(source)
+        target_dir = destination if relative == Path(".") else destination / relative
+        target_dir.mkdir(parents=True, exist_ok=True)
+        names = [*dirs, *files]
+        ignored = ignore(str(current_path), names) if ignore is not None else set()
+        if ignored:
+            dirs[:] = [name for name in dirs if name not in ignored]
+            files = [name for name in files if name not in ignored]
+        for dirname in dirs:
+            child = current_path / dirname
+            if child.is_symlink():
+                raise ValueError(f"Symlinks are not supported in album tree: {child}")
+            (target_dir / dirname).mkdir(exist_ok=True)
+        for filename in files:
+            child = current_path / filename
+            if child.is_symlink():
+                raise ValueError(f"Symlinks are not supported in album tree: {child}")
+            shutil.copyfile(child, target_dir / filename)
+
+
 def _chmod_tree(root: Path) -> None:
-    os.chmod(root, 0o755)
+    warned = False
+
+    def set_mode(path: Path, mode: int) -> None:
+        nonlocal warned
+        try:
+            os.chmod(path, mode)
+        except OSError as exc:
+            if exc.errno not in _CHMOD_TOLERATED_ERRNOS:
+                raise
+            if not warned:
+                logger.warning(
+                    "could not set permissions on %s; the filesystem manages them",
+                    root,
+                )
+                warned = True
+
+    set_mode(root, 0o755)
     for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
         current_path = Path(current)
         if current_path != root:
-            os.chmod(current_path, 0o755)
+            set_mode(current_path, 0o755)
         for dirname in dirs:
-            os.chmod(current_path / dirname, 0o755)
+            set_mode(current_path / dirname, 0o755)
         for filename in files:
-            os.chmod(current_path / filename, 0o644)
+            set_mode(current_path / filename, 0o644)
 
 
 def _fsync_tree(root: Path) -> None:
-    open_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     for current, _dirs, files in os.walk(root, topdown=False, followlinks=False):
         current_path = Path(current)
         for filename in files:
@@ -545,40 +660,59 @@ def _fsync_tree(root: Path) -> None:
                 os.fsync(fd)
             finally:
                 os.close(fd)
-        dir_fd = os.open(current_path, open_flags)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        fsync_directory(current_path)
+
+
+def rename_noreplace_strict(source: Path, destination: Path) -> None:
+    """Rename source to destination with renameat2 RENAME_NOREPLACE only."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        raise OSError(
+            errno.ENOSYS,
+            "renameat2 is not available",
+            str(source),
+            None,
+            str(destination),
+        )
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    result = renameat2(
+        _AT_FDCWD,
+        os.fsencode(source),
+        _AT_FDCWD,
+        os.fsencode(destination),
+        _RENAME_NOREPLACE,
+    )
+    if result == 0:
+        return
+    error = ctypes.get_errno()
+    if error == errno.EEXIST:
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(destination))
+    raise OSError(error, os.strerror(error), str(source), None, str(destination))
 
 
 def _rename_noreplace(source: Path, destination: Path) -> None:
-    libc = ctypes.CDLL(None, use_errno=True)
-    renameat2 = getattr(libc, "renameat2", None)
-    if renameat2 is not None:
-        renameat2.argtypes = [
-            ctypes.c_int,
-            ctypes.c_char_p,
-            ctypes.c_int,
-            ctypes.c_char_p,
-            ctypes.c_uint,
-        ]
-        renameat2.restype = ctypes.c_int
-        ctypes.set_errno(0)
-        result = renameat2(
-            _AT_FDCWD,
-            os.fsencode(source),
-            _AT_FDCWD,
-            os.fsencode(destination),
-            _RENAME_NOREPLACE,
-        )
-        if result == 0:
-            return
-        error = ctypes.get_errno()
-        if error not in (errno.ENOSYS, errno.EINVAL):
-            if error == errno.EEXIST:
-                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(destination))
-            raise OSError(error, os.strerror(error), str(source), None, str(destination))
+    """Rename source to destination without overwriting an existing path.
+
+    Callers hold the album lock, so the check-then-rename fallback used when
+    the filesystem does not support renameat2 RENAME_NOREPLACE is safe from
+    concurrent publishers.
+    """
+    try:
+        rename_noreplace_strict(source, destination)
+    except OSError as exc:
+        if exc.errno not in _UNSUPPORTED_RENAME_ERRNOS:
+            raise
+    else:
+        return
     if os.path.lexists(destination):
         raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(destination))
     os.rename(source, destination)
@@ -615,9 +749,244 @@ def _rename_exchange(first: Path, second: Path) -> None:
         return
     error = ctypes.get_errno()
     detail = os.strerror(error)
-    if error in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+    if error in _UNSUPPORTED_RENAME_ERRNOS:
         detail = f"renameat2 RENAME_EXCHANGE unsupported: {detail}"
     raise OSError(error, detail, str(first), None, str(second))
+
+
+def _validate_op_id(op_id: str) -> None:
+    assert isinstance(op_id, str) and _OP_ID_RE.fullmatch(op_id), (
+        f"op_id must match [A-Za-z0-9_-]{{1,40}}: {op_id!r}"
+    )
+
+
+def _replace_aside_path(destination: Path, op_id: str) -> Path:
+    _validate_op_id(op_id)
+    digest = hashlib.sha1(os.fsencode(destination.name)).hexdigest()[:12]
+    return destination.parent / f".mb-replace-{op_id}-{digest}"
+
+
+def _replace_intent_path(destination: Path, op_id: str) -> Path:
+    aside = _replace_aside_path(destination, op_id)
+    return aside.with_name(aside.name + ".json")
+
+
+def _write_intent_file(intent_path: Path, payload: dict[str, str]) -> None:
+    data = json.dumps(payload, sort_keys=True).encode("utf-8")
+    temp_path = intent_path.with_name(
+        f".{intent_path.name}.{uuid.uuid4().hex}.tmp"
+    )
+    fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        try:
+            _set_fd_mode(fd, 0o644, temp_path)
+            offset = 0
+            while offset < len(data):
+                written = os.write(fd, data[offset:])
+                if written <= 0:
+                    raise OSError(errno.EIO, "Short write while writing replace intent")
+                offset += written
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(temp_path, intent_path)
+        fsync_directory(intent_path.parent)
+    except BaseException:
+        try:
+            os.unlink(temp_path)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _write_replace_intent(destination: Path, op_id: str, state: str) -> None:
+    _write_intent_file(
+        _replace_intent_path(destination, op_id),
+        {"op_id": op_id, "destination": destination.name, "state": state},
+    )
+
+
+def _write_replace_marker(album: Path, op_id: str) -> None:
+    _validate_op_id(op_id)
+    marker = album / _REPLACE_MARKER_NAME
+    data = op_id.encode("utf-8")
+    fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        _set_fd_mode(fd, 0o644, marker)
+        offset = 0
+        while offset < len(data):
+            written = os.write(fd, data[offset:])
+            if written <= 0:
+                raise OSError(errno.EIO, "Short write while writing replace marker")
+            offset += written
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    fsync_directory(album)
+
+
+def _replace_marker_matches(destination: Path, op_id: str) -> bool:
+    marker = destination / _REPLACE_MARKER_NAME
+    try:
+        info = os.lstat(marker)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    try:
+        return marker.read_bytes() == op_id.encode("utf-8")
+    except OSError:
+        return False
+
+
+def _remove_replace_marker(destination: Path) -> None:
+    marker = destination / _REPLACE_MARKER_NAME
+    try:
+        os.unlink(marker)
+    except FileNotFoundError:
+        pass
+    fsync_directory(destination)
+
+
+def _delete_intent_file(intent_path: Path) -> None:
+    try:
+        os.unlink(intent_path)
+    except FileNotFoundError:
+        return
+    fsync_directory(intent_path.parent)
+
+
+def _infer_recycle_root(destination: Path) -> Path | None:
+    for parent in destination.parents:
+        candidate = parent / recycle.RECYCLE_DIR_NAME
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def _is_real_directory(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode)
+
+
+def _contains_regular_file(path: Path) -> bool:
+    for current, _dirs, files in os.walk(path, followlinks=False):
+        current_path = Path(current)
+        for filename in files:
+            if filename == _REPLACE_MARKER_NAME:
+                continue
+            try:
+                info = os.lstat(current_path / filename)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                return True
+    return False
+
+
+def _read_replace_intent(intent_path: Path) -> dict[str, Any]:
+    try:
+        raw = intent_path.read_bytes()
+    except OSError as exc:
+        raise ReplaceRecoveryConflict(
+            f"Could not read replace intent {intent_path.name}: {exc}"
+        ) from exc
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ReplaceRecoveryConflict(
+            f"Malformed replace intent {intent_path.name}: {exc}"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise ReplaceRecoveryConflict(
+            f"Malformed replace intent {intent_path.name}: expected an object"
+        )
+    return payload
+
+
+def _verify_placed_destination(destination: Path, op_id: str) -> None:
+    if not _is_real_directory(destination) or not _contains_regular_file(
+        destination
+    ):
+        raise ReplaceRecoveryConflict(
+            f"Cannot recover placed album {destination}: destination is not "
+            "a real directory containing a regular file"
+        )
+    if not _replace_marker_matches(destination, op_id):
+        raise ReplaceRecoveryConflict(
+            f"Cannot recover placed album {destination}: placement marker "
+            f"{_REPLACE_MARKER_NAME} is missing or does not match {op_id!r}"
+        )
+
+
+def recover_replace(
+    destination: Path,
+    op_id: str,
+    recycle_root: Path | None = None,
+) -> None:
+    """Recover an interrupted replacement using only ``op_id``'s artifacts."""
+    destination = Path(destination)
+    _validate_op_id(op_id)
+    aside = _replace_aside_path(destination, op_id)
+    intent_path = _replace_intent_path(destination, op_id)
+    aside_exists = os.path.lexists(aside)
+    intent_exists = os.path.lexists(intent_path)
+
+    if aside_exists and not intent_exists:
+        raise ReplaceRecoveryConflict(
+            f"Replace aside {aside.name} has no intent file {intent_path.name}"
+        )
+    if not aside_exists and not intent_exists:
+        if _is_real_directory(destination) and _replace_marker_matches(
+            destination, op_id
+        ):
+            _remove_replace_marker(destination)
+        return
+
+    payload = _read_replace_intent(intent_path)
+    if payload.get("op_id") != op_id:
+        raise ReplaceRecoveryConflict(
+            f"Replace intent {intent_path.name} belongs to op_id "
+            f"{payload.get('op_id')!r}, not {op_id!r}"
+        )
+    if payload.get("destination") != destination.name:
+        raise ReplaceRecoveryConflict(
+            f"Replace intent {intent_path.name} is for destination "
+            f"{payload.get('destination')!r}, not {destination.name!r}"
+        )
+    state = payload.get("state")
+    if state == "placed":
+        _verify_placed_destination(destination, op_id)
+        if aside_exists:
+            root = recycle_root
+            if root is None:
+                root = _infer_recycle_root(destination)
+            if root is None:
+                raise ReplaceRecoveryConflict(
+                    f"Cannot recycle replaced album {aside}: recycle root not found"
+                )
+            recycle.move(Path(root).parent, aside)
+        _delete_intent_file(intent_path)
+        _remove_replace_marker(destination)
+        return
+    if state == "aside":
+        if not aside_exists:
+            return
+        if os.path.lexists(destination):
+            raise ReplaceRecoveryConflict(
+                f"Cannot recover album {destination}: destination exists while "
+                "the replace intent is still 'aside'"
+            )
+        os.rename(aside, destination)
+        fsync_directory(destination.parent)
+        _delete_intent_file(intent_path)
+        return
+    raise ReplaceRecoveryConflict(
+        f"Malformed replace intent {intent_path.name}: invalid state {state!r}"
+    )
 
 
 def publish_album(staged: Path, destination: Path) -> None:
@@ -636,7 +1005,7 @@ def publish_album(staged: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     temp_dir = destination.parent / f".{destination.name}.{uuid.uuid4().hex}.tmp"
     try:
-        shutil.copytree(staged, temp_dir, symlinks=False)
+        copy_tree_data(staged, temp_dir)
         _chmod_tree(temp_dir)
         _fsync_tree(temp_dir)
         _rename_noreplace(temp_dir, destination)
@@ -646,8 +1015,15 @@ def publish_album(staged: Path, destination: Path) -> None:
         raise
 
 
-def replace_album(staged: Path, destination: Path, recycle_root: Path) -> None:
+def replace_album(
+    staged: Path,
+    destination: Path,
+    recycle_root: Path,
+    *,
+    op_id: str,
+) -> None:
     """Atomically replace an existing album and move the old tree to recycle."""
+    _validate_op_id(op_id)
     staged = Path(staged)
     destination = Path(destination)
     recycle_root = Path(recycle_root)
@@ -662,21 +1038,48 @@ def replace_album(staged: Path, destination: Path, recycle_root: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     temp_parent = destination.parent / f".{destination.name}.{uuid.uuid4().hex}.tmp"
     temp_dir = temp_parent / destination.name
-    swapped = False
+    aside = _replace_aside_path(destination, op_id)
+    intent_path = _replace_intent_path(destination, op_id)
+    exchanged = False
     try:
         temp_parent.mkdir()
-        shutil.copytree(staged, temp_dir, symlinks=False)
+        copy_tree_data(staged, temp_dir)
         _chmod_tree(temp_dir)
         _fsync_tree(temp_dir)
-        _rename_exchange(temp_dir, destination)
-        swapped = True
-        recycle.move(library_root, temp_dir)
+        try:
+            _rename_exchange(temp_dir, destination)
+        except OSError as exc:
+            if exc.errno not in _UNSUPPORTED_RENAME_ERRNOS:
+                raise
+            _write_replace_intent(destination, op_id, "aside")
+            _rename_noreplace(destination, aside)
+            _write_replace_marker(temp_dir, op_id)
+            try:
+                _rename_noreplace(temp_dir, destination)
+            except BaseException:
+                try:
+                    os.rename(aside, destination)
+                except OSError:
+                    pass
+                else:
+                    fsync_directory(destination.parent)
+                    _delete_intent_file(intent_path)
+                raise
+            fsync_directory(temp_parent)
+            fsync_directory(destination.parent)
+            _write_replace_intent(destination, op_id, "placed")
+            recycle.move(library_root, aside)
+            _delete_intent_file(intent_path)
+            _remove_replace_marker(destination)
+        else:
+            exchanged = True
+            recycle.move(library_root, temp_dir)
         try:
             temp_parent.rmdir()
         except OSError:
             pass
     except BaseException:
-        if swapped:
+        if exchanged:
             try:
                 if os.path.lexists(temp_dir):
                     _rename_exchange(temp_dir, destination)

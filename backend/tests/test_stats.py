@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -13,15 +15,23 @@ from conftest import (
     get_csrf,
     start_plex,
 )
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import extract, func, select
 from sqlalchemy.orm import Session
 
+from musicbuddy.api import stats as api_stats
 from musicbuddy.db.listening import Listen, NowPlaying
 from musicbuddy.db.models import User
 from musicbuddy.db.music import Album, Artist
 from musicbuddy.db.session import create_engine_from_url, make_session_factory
 from musicbuddy.listening import stats as listening_stats
+from musicbuddy.main import create_app
+from musicbuddy.providers.plex import (
+    FakePlexImageProvider,
+    PlexImage,
+    PlexProviderError,
+)
 from musicbuddy.providers.plex import PlexAccount as PlexProviderAccount
 
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
@@ -929,6 +939,88 @@ def test_now_playing_drops_stale_and_orders_playing_first(db: Session) -> None:
     assert items[1]["user"] == {"id": int(user.id), "name": "Alice"}
 
 
+def test_now_playing_cover_serialization(db: Session) -> None:
+    current = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+
+    def make(player_key: str, cover: str, minutes: int) -> NowPlaying:
+        return NowPlaying(
+            user_id=None,
+            server_account_id=None,
+            source="plex_webhook",
+            player_key=player_key,
+            client="plexamp",
+            artist="Artist",
+            track=player_key,
+            cover=cover,
+            state="playing",
+            position_ms=0,
+            duration_ms=200_000,
+            updated_at=current - timedelta(minutes=minutes),
+        )
+
+    rows = {
+        "relative": make(
+            "relative", "/library/metadata/1/thumb/2", 1
+        ),
+        "relative-query": make(
+            "relative-query", "/library/metadata/1/thumb/2?width=300", 2
+        ),
+        "same-host": make(
+            "same-host",
+            "http://plex.test:32400/library/metadata/3/art/4"
+            "?X-Plex-Token=stored-secret-token",
+            3,
+        ),
+        "external": make(
+            "external",
+            "https://resources.tidal.com/images/now.jpg",
+            4,
+        ),
+        "external-query": make(
+            "external-query",
+            "https://resources.tidal.com/images/now.jpg?width=300",
+            5,
+        ),
+        "external-other": make(
+            "external-other", "https://images.example/now.jpg", 6
+        ),
+        "http-lan": make(
+            "http-lan",
+            "http://192.168.1.10:32400/library/metadata/5/thumb/6",
+            7,
+        ),
+        "userinfo": make(
+            "userinfo",
+            "https://user@resources.tidal.com/images/now.jpg",
+            8,
+        ),
+        "invalid": make("invalid", "/other/thumb/5", 9),
+    }
+    db.add_all(list(rows.values()))
+    db.flush()
+
+    items = listening_stats.now_playing_items(
+        db, now=current, plex_url="http://plex.test:32400"
+    )
+    by_player = {item["player"]: item for item in items}
+    assert by_player["relative"]["cover"] == (
+        f"/api/now-playing/{rows['relative'].id}/cover"
+    )
+    assert by_player["relative-query"]["cover"] is None
+    assert by_player["same-host"]["cover"] == (
+        f"/api/now-playing/{rows['same-host'].id}/cover"
+    )
+    assert by_player["external"]["cover"] == (
+        "https://resources.tidal.com/images/now.jpg"
+    )
+    assert by_player["external-query"]["cover"] is None
+    assert by_player["external-other"]["cover"] is None
+    assert by_player["http-lan"]["cover"] is None
+    assert by_player["userinfo"]["cover"] is None
+    assert by_player["invalid"]["cover"] is None
+    assert "stored-secret-token" not in str(items)
+
+
 def _bootstrap_admin(client: TestClient) -> tuple[int, str]:
     response = bootstrap_login(client)
     assert response.status_code == 200, response.text
@@ -1092,3 +1184,289 @@ def test_recent_and_now_playing_api(client: TestClient, app: Any) -> None:
     assert [item["player"] for item in playing_items] == ["live"]
     assert playing_items[0]["position_ms"] == 5000
     assert playing_items[0]["duration_ms"] == 180_000
+
+
+def _now_playing_row(
+    *,
+    player_key: str,
+    cover: str | None,
+    updated_at: datetime | None = None,
+) -> NowPlaying:
+    return NowPlaying(
+        user_id=None,
+        server_account_id=None,
+        source="plex_webhook",
+        player_key=player_key,
+        client="plexamp",
+        artist="Artist",
+        track="Track",
+        cover=cover,
+        state="playing",
+        position_ms=0,
+        duration_ms=200_000,
+        updated_at=updated_at or datetime.now(UTC),
+    )
+
+
+def test_now_playing_cover_route_requires_plex_url(
+    client: TestClient, app: Any
+) -> None:
+    _bootstrap_admin(client)
+    with app.state.session_factory() as db:
+        row = _now_playing_row(
+            player_key="no-url", cover="/library/metadata/1/thumb/2"
+        )
+        db.add(row)
+        db.commit()
+        row_id = int(row.id)
+
+    response = client.get(f"/api/now-playing/{row_id}/cover")
+    assert response.status_code == 404
+
+
+def test_now_playing_cover_route_with_fake_cache_and_errors(
+    settings_factory: Any, fake_provider: Any
+) -> None:
+    settings = settings_factory(
+        plex_url="http://plex.test:32400",
+        plex_token="super-secret-token",
+    )
+    fake_image = FakePlexImageProvider()
+    app = create_app(
+        settings,
+        plex_provider=fake_provider,
+        plex_image_provider=fake_image,
+    )
+    with TestClient(app) as client:
+        _bootstrap_admin(client)
+        with app.state.session_factory() as db:
+            valid = _now_playing_row(
+                player_key="valid",
+                cover=(
+                    "http://plex.test:32400/library/metadata/1/thumb/2"
+                    "?X-Plex-Token=stored-secret-token"
+                ),
+            )
+            invalid = _now_playing_row(
+                player_key="invalid", cover="/media/metadata/1/thumb/2"
+            )
+            failing = _now_playing_row(
+                player_key="failing",
+                cover="/library/metadata/9/thumb/9",
+            )
+            db.add_all([valid, invalid, failing])
+            db.commit()
+            valid_id = int(valid.id)
+            invalid_id = int(invalid.id)
+            failing_id = int(failing.id)
+
+        response = client.get(f"/api/now-playing/{valid_id}/cover")
+        assert response.status_code == 200, response.text
+        assert response.headers["content-type"] == "image/png"
+        assert response.headers["cache-control"] == "private, max-age=300"
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.content == fake_image.data
+        assert fake_image.paths == ["/library/metadata/1/thumb/2"]
+        assert "super-secret-token" not in response.content.decode("latin-1")
+        assert "super-secret-token" not in str(response.headers)
+        assert "stored-secret-token" not in response.content.decode("latin-1")
+        assert "stored-secret-token" not in str(response.headers)
+
+        cached = client.get(f"/api/now-playing/{valid_id}/cover")
+        assert cached.status_code == 200
+        assert fake_image.paths == ["/library/metadata/1/thumb/2"]
+
+        missing = client.get("/api/now-playing/999999/cover")
+        assert missing.status_code == 404
+        invalid_response = client.get(f"/api/now-playing/{invalid_id}/cover")
+        assert invalid_response.status_code == 404
+
+        fake_image.error = PlexProviderError("Plex unavailable")
+        failed = client.get(f"/api/now-playing/{failing_id}/cover")
+        assert failed.status_code == 502
+        assert failed.json() == {"detail": "Couldn't load artwork from Plex."}
+
+        fake_image.error = None
+        member_client, _ = _member_client(app, fake_provider)
+        member_response = member_client.get(f"/api/now-playing/{valid_id}/cover")
+        assert member_response.status_code == 200
+
+
+def test_cover_cache_enforces_byte_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(api_stats, "COVER_CACHE_MAX_BYTES", 8)
+    cache = api_stats._CoverCache()
+    cache.set("a", PlexImage(data=b"12345", content_type="image/png"))
+    cache.set("b", PlexImage(data=b"67890", content_type="image/png"))
+    assert cache.get("a") is None
+    assert cache.get("b") is not None
+
+
+def test_cover_cache_enforces_entry_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(api_stats, "COVER_CACHE_LIMIT", 2)
+    cache = api_stats._CoverCache()
+    cache.set("a", PlexImage(data=b"a", content_type="image/png"))
+    cache.set("b", PlexImage(data=b"b", content_type="image/png"))
+    cache.set("c", PlexImage(data=b"c", content_type="image/png"))
+    assert cache.get("a") is None
+    assert cache.get("b") is not None
+    assert cache.get("c") is not None
+
+
+async def test_cover_cache_coalesces_concurrent_misses(
+    settings_factory: Any, fake_provider: Any
+) -> None:
+    class SlowImageProvider(FakePlexImageProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        async def fetch_image(self, path: str) -> PlexImage:
+            self.calls += 1
+            await asyncio.sleep(0.02)
+            return await super().fetch_image(path)
+
+    fake_image = SlowImageProvider()
+    settings = settings_factory(
+        plex_url="http://plex.test:32400",
+        plex_token="secret-token",
+    )
+    app = create_app(
+        settings,
+        plex_provider=fake_provider,
+        plex_image_provider=fake_image,
+    )
+    with app.state.session_factory() as db:
+        row = _now_playing_row(
+            player_key="coalesce", cover="/library/metadata/1/thumb/2"
+        )
+        db.add(row)
+        db.commit()
+        row_id = int(row.id)
+    request = SimpleNamespace(app=app)
+
+    async def call() -> Any:
+        with app.state.session_factory() as db:
+            return await api_stats.get_now_playing_cover(
+                row_id, request, db, None
+            )
+
+    first, second = await asyncio.gather(call(), call())
+    assert first.body == fake_image.data
+    assert second.body == fake_image.data
+    assert fake_image.calls == 1
+
+
+async def test_cover_cache_cancelled_follower_keeps_fetch_for_leader(
+    settings_factory: Any, fake_provider: Any
+) -> None:
+    class GatedImageProvider(FakePlexImageProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def fetch_image(self, path: str) -> PlexImage:
+            self.calls += 1
+            self.started.set()
+            await self.release.wait()
+            return await super().fetch_image(path)
+
+    fake_image = GatedImageProvider()
+    settings = settings_factory(
+        plex_url="http://plex.test:32400",
+        plex_token="secret-token",
+    )
+    app = create_app(
+        settings,
+        plex_provider=fake_provider,
+        plex_image_provider=fake_image,
+    )
+    with app.state.session_factory() as db:
+        row = _now_playing_row(
+            player_key="coalesce-cancel",
+            cover="/library/metadata/1/thumb/2",
+        )
+        db.add(row)
+        db.commit()
+        row_id = int(row.id)
+    request = SimpleNamespace(app=app)
+
+    async def call() -> Any:
+        with app.state.session_factory() as db:
+            return await api_stats.get_now_playing_cover(
+                row_id, request, db, None
+            )
+
+    leader = asyncio.create_task(call())
+    await fake_image.started.wait()
+    cancelled = asyncio.create_task(call())
+    other = asyncio.create_task(call())
+    await asyncio.sleep(0.01)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    fake_image.release.set()
+    first, second = await asyncio.gather(leader, other)
+    assert first.body == fake_image.data
+    assert second.body == fake_image.data
+    assert fake_image.calls == 1
+
+
+async def test_cover_cache_coalesces_concurrent_errors(
+    settings_factory: Any, fake_provider: Any
+) -> None:
+    class FailingImageProvider(FakePlexImageProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        async def fetch_image(self, path: str) -> PlexImage:
+            self.calls += 1
+            await asyncio.sleep(0.02)
+            self.paths.append(path)
+            raise PlexProviderError("Plex unavailable")
+
+    fake_image = FailingImageProvider()
+    settings = settings_factory(
+        plex_url="http://plex.test:32400",
+        plex_token="secret-token",
+    )
+    app = create_app(
+        settings,
+        plex_provider=fake_provider,
+        plex_image_provider=fake_image,
+    )
+    with app.state.session_factory() as db:
+        row = _now_playing_row(
+            player_key="coalesce-error", cover="/library/metadata/1/thumb/2"
+        )
+        db.add(row)
+        db.commit()
+        row_id = int(row.id)
+    request = SimpleNamespace(app=app)
+
+    async def call() -> Any:
+        with app.state.session_factory() as db:
+            try:
+                await api_stats.get_now_playing_cover(
+                    row_id, request, db, None
+                )
+            except HTTPException as exc:
+                return exc
+        raise AssertionError("expected HTTPException")
+
+    results = await asyncio.gather(*(call() for _ in range(5)))
+    assert all(
+        isinstance(result, HTTPException)
+        and result.status_code == 502
+        and result.detail == "Couldn't load artwork from Plex."
+        for result in results
+    )
+    assert fake_image.calls == 1
+    assert fake_image.paths == ["/library/metadata/1/thumb/2"]
+
+    again = await call()
+    assert isinstance(again, HTTPException)
+    assert again.status_code == 502
+    assert fake_image.calls == 2

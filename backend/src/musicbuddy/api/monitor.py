@@ -16,6 +16,7 @@ from musicbuddy.api.auth import enforce_rate_limit, verify_mutation
 from musicbuddy.api.schemas import OkOut
 from musicbuddy.calendar import ical
 from musicbuddy.core import approvals, quota
+from musicbuddy.core.artwork import album_cover_url
 from musicbuddy.core.config import Settings
 from musicbuddy.core.security import generate_token, hash_token, utcnow
 from musicbuddy.db.models import User
@@ -263,7 +264,7 @@ def get_wanted(
                 artist_id=album.artist_id,
                 kind=album.kind,
                 date=_date_text(album.release_date),
-                cover=album.cover,
+                cover=album_cover_url(album),
                 status=album.status,
                 tidal_id=album.tidal_id,
             )

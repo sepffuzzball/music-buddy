@@ -117,6 +117,12 @@ and the review queue. The header shows `Import library` to admins and
 
 - **Albums**: releases in Plex. Empty state: `Your library is empty`; with a
   filter that matches nothing: `No matching albums`.
+
+Album covers come from artwork already in your library: a cover file such as
+`cover.jpg` or `folder.jpg` (`front` or `album`, png/webp too, any case) in the
+album folder, or the picture embedded in the audio files. MusicBuddy serves
+these itself and never modifies library artwork on import; remote artwork is
+fetched only for albums with no local artwork at all.
 - **Artists**: artists grouped from the library or added from TIDAL. The note
   below says "Monitoring an artist adds their missing releases to `Wanted`."
   Each artist shows `Monitor` or `Monitored` (or a badge), and opening the

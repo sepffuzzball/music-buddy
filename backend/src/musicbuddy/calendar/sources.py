@@ -140,12 +140,14 @@ def _candidate(
     release_date: Any,
     mbid: Any = None,
     tidal_id: Any = None,
+    cover: Any = None,
 ) -> dict[str, Any] | None:
     normalized_title = str(title or "").strip()
     if not normalized_title:
         return None
     mbid_text = str(mbid).strip() if mbid is not None else ""
     tidal_text = str(tidal_id).strip() if tidal_id is not None else ""
+    cover_text = str(cover).strip() if cover is not None else ""
     return {
         "source": source,
         "mbid": mbid_text or None,
@@ -153,6 +155,7 @@ def _candidate(
         "title": normalized_title,
         "kind": normalize_kind(kind),
         "release_date": parse_release_date(release_date),
+        "cover": cover_text or None,
     }
 
 
@@ -190,6 +193,8 @@ def merge_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
             match["mbid"] = mbid
         if not match.get("tidal_id") and tidal_id:
             match["tidal_id"] = tidal_id
+        if not match.get("cover") and candidate.get("cover"):
+            match["cover"] = candidate["cover"]
         if match.get("release_date") is None and candidate.get("release_date") is not None:
             match["release_date"] = candidate["release_date"]
         if match.get("kind") in (None, "", "other") and candidate.get("kind"):
@@ -256,6 +261,7 @@ def _tidal_candidates(
             release_date=summary.get("date") or summary.get("release_date"),
             mbid=summary.get("mbid"),
             tidal_id=summary.get("id"),
+            cover=summary.get("cover"),
         )
         if candidate is not None:
             rows.append(candidate)

@@ -13,6 +13,7 @@ from conftest import (
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from musicbuddy.core.artwork import local_art_hash
 from musicbuddy.core.security import hash_token, utcnow
 from musicbuddy.db.models import User
 from musicbuddy.db.music import (
@@ -363,14 +364,20 @@ def test_wanted_lists_monitored_albums_and_pending_approval_downloads(
             cover="https://covers.example/wanted.jpg",
             extra={},
         )
+        downloading_art = {
+            "source": "file",
+            "name": "cover.jpg",
+            "mtime": 10,
+            "size": 123,
+        }
         downloading = Album(
             artist_id=monitored.id,
             title="Downloading One",
             tidal_id="43012",
             kind="ep",
             status="downloading",
-            cover=None,
-            extra={},
+            cover="https://covers.example/remote.jpg",
+            extra={"local_art": downloading_art},
         )
         failed = Album(
             artist_id=other.id,
@@ -410,6 +417,7 @@ def test_wanted_lists_monitored_albums_and_pending_approval_downloads(
         )
         db.add_all([wanted, downloading, failed, owned, hidden, pending])
         db.flush()
+        downloading_id = downloading.id
         db.add(
             Job(
                 kind="download",
@@ -448,6 +456,13 @@ def test_wanted_lists_monitored_albums_and_pending_approval_downloads(
     wanted_item = next(item for item in payload["items"] if item["title"] == "Wanted One")
     assert wanted_item["date"] == "2026-05-01"
     assert wanted_item["cover"] == "https://covers.example/wanted.jpg"
+    downloading_item = next(
+        item for item in payload["items"] if item["title"] == "Downloading One"
+    )
+    version = local_art_hash(downloading_art)
+    assert downloading_item["cover"] == (
+        f"/api/library/albums/{downloading_id}/cover?v={version}"
+    )
 
     page = client.get("/api/wanted?offset=1&limit=2")
     assert page.status_code == 200

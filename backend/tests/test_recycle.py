@@ -694,3 +694,170 @@ def test_preserve_copy_entry_supports_find_and_purge(tmp_path: Path) -> None:
     assert recycle.purge(library, 14, now=old_now + timedelta(days=30)) == 1
     assert not destination.exists()
     assert source.read_bytes() == b"old-audio"
+
+
+def test_preserve_copy_tolerates_fchmod_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    library = tmp_path / "library"
+    source = _write(library / "Artist" / "Song.flac", b"old-audio")
+
+    def failing_link(*args: Any, **kwargs: Any) -> None:
+        raise OSError(errno.EPERM, "hard link unavailable")
+
+    def failing_fchmod(fd: int, mode: int) -> None:
+        raise PermissionError(errno.EPERM, "chmod denied")
+
+    monkeypatch.setattr(recycle.os, "link", failing_link)
+    monkeypatch.setattr(recycle.os, "fchmod", failing_fchmod)
+    with caplog.at_level(logging.WARNING, logger="musicbuddy.core.recycle"):
+        destination = recycle.preserve_copy(
+            source, "upgrade:1:file:chmod", library_root=library
+        )
+
+    assert destination.read_bytes() == b"old-audio"
+    warnings = [
+        record
+        for record in caplog.records
+        if "could not set permissions on" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "the filesystem manages them" in warnings[0].getMessage()
+
+
+def test_preserve_copy_propagates_other_fchmod_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = tmp_path / "library"
+    source = _write(library / "Artist" / "Song.flac", b"old-audio")
+
+    def failing_link(*args: Any, **kwargs: Any) -> None:
+        raise OSError(errno.EPERM, "hard link unavailable")
+
+    def failing_fchmod(fd: int, mode: int) -> None:
+        raise OSError(errno.EIO, "io error")
+
+    monkeypatch.setattr(recycle.os, "link", failing_link)
+    monkeypatch.setattr(recycle.os, "fchmod", failing_fchmod)
+    with pytest.raises(OSError):
+        recycle.preserve_copy(source, "upgrade:1:file:chmod-io", library_root=library)
+
+
+def test_move_tolerates_unsupported_directory_fsync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = tmp_path / "library"
+    source = _write(library / "Artist" / "Song.flac", b"old-audio")
+    original_fsync = os.fsync
+
+    def tolerant_fsync(fd: int) -> None:
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            raise OSError(errno.ENOTSUP, "directory fsync unsupported")
+        original_fsync(fd)
+
+    monkeypatch.setattr(recycle.os, "fsync", tolerant_fsync)
+    destination = recycle.move(library, source)
+
+    assert destination.is_file()
+    assert destination.read_bytes() == b"old-audio"
+    assert not source.exists()
+
+
+def test_preserve_copy_propagates_fchmod_eacces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = tmp_path / "library"
+    source = _write(library / "Artist" / "Song.flac", b"old-audio")
+
+    def failing_link(*args: Any, **kwargs: Any) -> None:
+        raise OSError(errno.EPERM, "hard link unavailable")
+
+    def failing_fchmod(fd: int, mode: int) -> None:
+        raise PermissionError(errno.EACCES, "permission denied")
+
+    monkeypatch.setattr(recycle.os, "link", failing_link)
+    monkeypatch.setattr(recycle.os, "fchmod", failing_fchmod)
+    with pytest.raises(PermissionError):
+        recycle.preserve_copy(
+            source, "upgrade:1:file:chmod-eacces", library_root=library
+        )
+
+
+def test_move_bounds_long_utf8_name_and_keeps_original_path(
+    tmp_path: Path,
+) -> None:
+    library = tmp_path / "library"
+    name = "\u00e9" * 120
+    assert len(name.encode("utf-8")) == 240
+    source = _write(library / "Artist" / name, b"audio-bytes")
+    now = datetime(2026, 3, 4, 5, 6, 7, tzinfo=UTC)
+
+    destination = recycle.move(
+        library, source, now=now, op_id="long-move"
+    )
+
+    assert len(os.fsencode(destination.name)) <= 255
+    manifest_path = destination.with_name(
+        destination.name + recycle.MANIFEST_SUFFIX
+    )
+    assert len(os.fsencode(manifest_path.name)) <= 255
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["original_path"] == f"Artist/{name}"
+    assert recycle.find(library, "long-move") == destination
+    assert destination.read_bytes() == b"audio-bytes"
+    assert recycle.purge(library, 14, now=now + timedelta(days=30)) == 1
+    assert not destination.exists()
+    assert not manifest_path.exists()
+
+
+def test_preserve_copy_bounds_long_name_for_copy_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = tmp_path / "library"
+    name = "\u00e9" * 120
+    assert len(name.encode("utf-8")) == 240
+    source = _write(library / "Artist" / name, b"old-audio")
+    now = datetime(2026, 3, 4, 5, 6, 7, tzinfo=UTC)
+
+    def failing_link(*args: Any, **kwargs: Any) -> None:
+        raise OSError(errno.EPERM, "hard link unavailable")
+
+    monkeypatch.setattr(recycle.os, "link", failing_link)
+    destination = recycle.preserve_copy(
+        source, "long-preserve", library_root=library, now=now
+    )
+
+    assert len(os.fsencode(destination.name)) <= 255
+    manifest_path = destination.with_name(
+        destination.name + recycle.MANIFEST_SUFFIX
+    )
+    assert len(os.fsencode(manifest_path.name)) <= 255
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["original_path"] == f"Artist/{name}"
+    assert recycle.find(library, "long-preserve") == destination
+    assert destination.read_bytes() == b"old-audio"
+    assert source.read_bytes() == b"old-audio"
+    assert recycle.purge(library, 14, now=now + timedelta(days=30)) == 1
+    assert not destination.exists()
+    assert not manifest_path.exists()
+
+
+def test_move_propagates_ebadf_directory_fsync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = tmp_path / "library"
+    source = _write(library / "Artist" / "Song.flac", b"old-audio")
+    original_fsync = os.fsync
+
+    def failing_fsync(fd: int) -> None:
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            raise OSError(errno.EBADF, "bad file descriptor")
+        original_fsync(fd)
+
+    monkeypatch.setattr(recycle.os, "fsync", failing_fsync)
+    with pytest.raises(OSError) as excinfo:
+        recycle.move(library, source)
+
+    assert excinfo.value.errno == errno.EBADF

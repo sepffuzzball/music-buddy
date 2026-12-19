@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -14,6 +16,7 @@ from conftest import (
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, select
 
+from musicbuddy.core.artwork import local_art_hash
 from musicbuddy.core.security import utcnow
 from musicbuddy.db.discovery import Recommendation
 from musicbuddy.db.models import User
@@ -223,6 +226,93 @@ def test_library_requires_auth_filters_paginates_and_omits_secrets(
     assert client.get("/api/library", params={"offset": -1}).status_code == 422
     assert client.get("/api/library", params={"limit": 0}).status_code == 422
 
+
+
+def test_album_cover_uses_local_art_url_and_serves_bytes_with_cache(
+    client: TestClient, app: Any, tmp_path: Path
+) -> None:
+    assert client.get("/api/library/albums/1/cover").status_code == 401
+    _admin_login(client)
+    library = tmp_path / "library"
+    album_dir = library / "Artist" / "Album"
+    album_dir.mkdir(parents=True)
+    cover_bytes = b"\xff\xd8\xff\xe0local-cover"
+    (album_dir / "cover.jpg").write_bytes(cover_bytes)
+    app.state.settings.library_path = str(library)
+
+    local_art = {
+        "source": "file",
+        "name": "cover.jpg",
+        "mtime": int((album_dir / "cover.jpg").stat().st_mtime),
+        "size": len(cover_bytes),
+    }
+    remote_cover = "https://covers.example/remote.jpg"
+    with app.state.session_factory() as db:
+        artist = Artist(name="Cover Artist", tidal_id="99001", extra={})
+        db.add(artist)
+        db.flush()
+        album = Album(
+            artist_id=artist.id,
+            title="Cover Album",
+            tidal_id="99002",
+            kind="album",
+            status="owned",
+            cover=remote_cover,
+            extra={"local_art": local_art},
+        )
+        remote_album = Album(
+            artist_id=artist.id,
+            title="Remote Album",
+            tidal_id="99003",
+            kind="album",
+            status="owned",
+            cover=remote_cover,
+            extra={},
+        )
+        db.add_all([album, remote_album])
+        db.flush()
+        db.add(
+            Track(
+                album_id=album.id,
+                title="Track",
+                path="Artist/Album/01.flac",
+                confidence=1.0,
+                extra={},
+            )
+        )
+        db.commit()
+        album_id = album.id
+        remote_album_id = remote_album.id
+
+    library_payload = client.get("/api/library").json()
+    albums_by_id = {item["id"]: item for item in library_payload["albums"]}
+    version = local_art_hash(local_art)
+    cover_url = f"/api/library/albums/{album_id}/cover?v={version}"
+    assert albums_by_id[album_id]["cover"] == cover_url
+    assert albums_by_id[remote_album_id]["cover"] == remote_cover
+
+    response = client.get(cover_url)
+    assert response.status_code == 200, response.text
+    assert response.content == cover_bytes
+    assert response.headers["content-type"].startswith("image/jpeg")
+    assert response.headers["cache-control"] == "private, max-age=86400"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    etag = response.headers["etag"]
+    assert etag == f'"{hashlib.sha1(cover_bytes).hexdigest()}"'
+
+    not_modified = client.get(cover_url, headers={"If-None-Match": etag})
+    assert not_modified.status_code == 304
+    assert not_modified.content == b""
+    assert not_modified.headers["x-content-type-options"] == "nosniff"
+
+    no_local = client.get(f"/api/library/albums/{remote_album_id}/cover")
+    assert no_local.status_code == 404
+    unknown = client.get("/api/library/albums/999999/cover")
+    assert unknown.status_code == 404
+
+    (album_dir / "cover.jpg").unlink()
+    missing = client.get(cover_url)
+    assert missing.status_code == 404
 
 def test_admin_mutations_persist_and_member_is_forbidden(
     client: TestClient, app: Any, fake_provider: Any

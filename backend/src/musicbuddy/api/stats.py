@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 from python_multipart.exceptions import MultipartParseError
 from python_multipart.multipart import MultipartParser, parse_options_header
@@ -17,13 +21,24 @@ from musicbuddy.api import access
 from musicbuddy.api.auth import verify_mutation
 from musicbuddy.core.config import Settings
 from musicbuddy.core.settings_store import load as load_app_settings
+from musicbuddy.db.listening import NowPlaying
 from musicbuddy.db.models import User
 from musicbuddy.jobs.dispatch import enqueue
 from musicbuddy.listening import stats as listening_stats
+from musicbuddy.providers.plex import (
+    PlexImage,
+    PlexImageProvider,
+    PlexProviderError,
+    plex_image_path,
+)
 
 router = APIRouter()
 
 IMPORT_MAX_BYTES = 200 * 1024 * 1024
+COVER_CACHE_LIMIT = 64
+COVER_CACHE_MAX_BYTES = 32 * 1024 * 1024
+COVER_CACHE_TTL_SECONDS = 600.0
+_CACHE_INIT_LOCK = threading.Lock()
 IMPORT_CHUNK_BYTES = 1024 * 1024
 IMPORT_MULTIPART_OVERHEAD = 1024 * 1024
 IMPORT_ALLOWED_FORMATS = ("listenbrainz_zip", "lastfm_csv")
@@ -194,11 +209,137 @@ def get_recent_listens(
 
 @router.get("/api/now-playing", response_model=NowPlayingListOut)
 def get_now_playing(
+    request: Request,
     db: Session = Depends(access.database),
     _current: User = Depends(access.user),
 ) -> NowPlayingListOut:
-    items = listening_stats.now_playing_items(db)
+    settings = _settings(request)
+    items = listening_stats.now_playing_items(db, plex_url=settings.plex_url)
     return NowPlayingListOut.model_validate({"items": items})
+
+
+class _CoverCache:
+    def __init__(self) -> None:
+        self._items: OrderedDict[str, tuple[float, PlexImage]] = OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+        self._inflight: dict[str, asyncio.Future[PlexImage]] = {}
+
+    def _drop(self, key: str) -> None:
+        entry = self._items.pop(key, None)
+        if entry is not None:
+            self._bytes -= len(entry[1].data)
+
+    def get(self, key: str) -> PlexImage | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._items.get(key)
+            if entry is None:
+                return None
+            expires, image = entry
+            if expires <= now:
+                self._drop(key)
+                return None
+            self._items.move_to_end(key)
+            return image
+
+    def set(self, key: str, image: PlexImage) -> None:
+        expires = time.monotonic() + COVER_CACHE_TTL_SECONDS
+        with self._lock:
+            existing = self._items.get(key)
+            if existing is not None:
+                self._bytes -= len(existing[1].data)
+            self._items[key] = (expires, image)
+            self._bytes += len(image.data)
+            self._items.move_to_end(key)
+            while self._items and (
+                len(self._items) > COVER_CACHE_LIMIT
+                or self._bytes > COVER_CACHE_MAX_BYTES
+            ):
+                self._drop(next(iter(self._items)))
+
+    def begin_fetch(self, key: str) -> tuple[asyncio.Future[PlexImage], bool]:
+        with self._lock:
+            future = self._inflight.get(key)
+            if future is not None:
+                return future, False
+            future = asyncio.get_running_loop().create_future()
+            self._inflight[key] = future
+            return future, True
+
+    def finish_fetch(self, key: str, future: asyncio.Future[PlexImage]) -> None:
+        with self._lock:
+            if self._inflight.get(key) is future:
+                del self._inflight[key]
+
+
+def _cover_cache(request: Request) -> _CoverCache:
+    cache: _CoverCache | None = getattr(
+        request.app.state, "now_playing_cover_cache", None
+    )
+    if cache is None:
+        with _CACHE_INIT_LOCK:
+            cache = getattr(request.app.state, "now_playing_cover_cache", None)
+            if cache is None:
+                cache = _CoverCache()
+                request.app.state.now_playing_cover_cache = cache
+    return cache
+
+
+@router.get("/api/now-playing/{now_playing_id}/cover")
+async def get_now_playing_cover(
+    now_playing_id: int,
+    request: Request,
+    db: Session = Depends(access.database),
+    _current: User = Depends(access.user),
+) -> Response:
+    settings = _settings(request)
+    provider: PlexImageProvider | None = getattr(
+        request.app.state, "plex_image_provider", None
+    )
+    if not settings.plex_url.strip() or provider is None:
+        raise HTTPException(status_code=404, detail="Artwork not available")
+    row = db.get(NowPlaying, now_playing_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Now playing not found")
+    path = plex_image_path(row.cover or "", settings.plex_url)
+    if path is None:
+        raise HTTPException(status_code=404, detail="Artwork not available")
+    db.close()
+    cache = _cover_cache(request)
+    image = cache.get(path)
+    if image is None:
+        future, leader = cache.begin_fetch(path)
+        if not leader:
+            image = await asyncio.shield(future)
+        else:
+            try:
+                image = await provider.fetch_image(path)
+            except PlexProviderError:
+                error = HTTPException(
+                    status_code=502,
+                    detail="Couldn't load artwork from Plex.",
+                )
+                future.set_exception(error)
+                future.exception()
+                raise error from None
+            except BaseException as exc:
+                future.set_exception(exc)
+                future.exception()
+                raise
+            else:
+                cache.set(path, image)
+                future.set_result(image)
+            finally:
+                cache.finish_fetch(path, future)
+    return Response(
+        content=image.data,
+        media_type=image.content_type,
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 def _declared_length(request: Request) -> int | None:

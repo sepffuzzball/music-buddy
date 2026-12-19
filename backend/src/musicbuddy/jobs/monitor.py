@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -218,7 +218,47 @@ def _insert_release(
     return existing, False
 
 
-def _ensure_wanted_album(db: Session, artist: Artist, release: Release) -> Album:
+def fill_album_cover_if_empty(db: Session, album_id: int, cover: str) -> bool:
+    """Atomically set an album cover only when the stored cover is empty."""
+    if not isinstance(cover, str):
+        return False
+    text = cover.strip()
+    if not text:
+        return False
+    result = db.execute(
+        update(Album)
+        .where(Album.id == album_id)
+        .where((Album.cover.is_(None)) | (Album.cover == ""))
+        .values(cover=text)
+        .execution_options(synchronize_session="fetch")
+    )
+    return bool(getattr(result, "rowcount", 0))
+
+
+def _summary_cover(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
+
+
+def _set_album_cover(db: Session, album: Album, value: Any) -> None:
+    if album.cover:
+        return
+    cover = _summary_cover(value)
+    if not cover or album.id is None:
+        return
+    if fill_album_cover_if_empty(db, int(album.id), cover):
+        album.cover = cover
+
+
+def _ensure_wanted_album(
+    db: Session,
+    artist: Artist,
+    release: Release,
+    *,
+    cover: Any = None,
+) -> Album:
     album: Album | None = None
     if release.tidal_id:
         found = db.scalar(
@@ -255,6 +295,7 @@ def _ensure_wanted_album(db: Session, artist: Artist, release: Release) -> Album
             release_date=release.release_date,
             kind=release.kind,
             status="wanted",
+            cover=_summary_cover(cover),
             extra={},
         )
         db.add(album)
@@ -270,6 +311,7 @@ def _ensure_wanted_album(db: Session, artist: Artist, release: Release) -> Album
             album.kind = release.kind
         if album.status not in ("owned", "superseded"):
             album.status = "wanted"
+        _set_album_cover(db, album, cover)
     release.album_id = album.id
     return album
 
@@ -440,7 +482,7 @@ def _poll_release(
         if release.release_date is None and match_date is not None:
             release.release_date = match_date
         release.next_check = None
-        _ensure_wanted_album(db, artist, release)
+        _ensure_wanted_album(db, artist, release, cover=detail.get("cover"))
         release.status = "available"
         covered = False
         if release.kind == "single" and resolved_id:
@@ -649,6 +691,7 @@ def _handle_discography_sync(
                     release_date=release_date,
                     kind=kind,
                     status="wanted",
+                    cover=_summary_cover(summary.get("cover")),
                     extra={},
                 )
                 db.add(album)
@@ -666,6 +709,7 @@ def _handle_discography_sync(
                     album.release_date = release_date
                 if album.kind in ("", "other") and kind:
                     album.kind = kind
+                _set_album_cover(db, album, summary.get("cover"))
             covered = False
             should_download = bool(app.auto_download and missing)
             if should_download and kind == "single":
@@ -906,7 +950,9 @@ def _handle_release_check(db: Session, job: Job, settings: Settings) -> None:
                         album_id=None,
                     )
                     if created:
-                        _ensure_wanted_album(db, artist, release)
+                        _ensure_wanted_album(
+                            db, artist, release, cover=item.get("cover")
+                        )
                         notify(
                             db,
                             kind="new_release",
@@ -1178,4 +1224,4 @@ def handle(db: Session, job: Job, settings: Settings) -> None:
     db.commit()
 
 
-__all__ = ["MonitorJobError", "handle"]
+__all__ = ["MonitorJobError", "fill_album_cover_if_empty", "handle"]

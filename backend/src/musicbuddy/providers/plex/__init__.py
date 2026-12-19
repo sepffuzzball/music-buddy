@@ -154,13 +154,31 @@ class PlexHttpProvider:
         return _parse_account(data)
 
 
-from musicbuddy.providers.plex.fake import FakePlexProvider  # noqa: E402
+from musicbuddy.providers.plex.fake import (  # noqa: E402
+    FakePlexImageProvider,
+    FakePlexProvider,
+)
+from musicbuddy.providers.plex.image import (  # noqa: E402
+    MAX_IMAGE_BYTES,
+    PlexHttpImageProvider,
+    PlexImage,
+    PlexImageProvider,
+    image_provider_for,
+    plex_image_path,
+)
 
 __all__ = [
+    "MAX_IMAGE_BYTES",
+    "FakePlexImageProvider",
     "FakePlexProvider",
     "PlexAccount",
+    "PlexHttpImageProvider",
     "PlexHttpProvider",
+    "PlexImage",
+    "PlexImageProvider",
     "PlexPin",
     "PlexProvider",
     "PlexProviderError",
+    "image_provider_for",
+    "plex_image_path",
 ]

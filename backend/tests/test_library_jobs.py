@@ -10,6 +10,7 @@ import stat
 import sys
 import threading
 import types
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -19,13 +20,14 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
-from mutagen.flac import FLAC
+from mutagen.flac import FLAC, Picture
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from musicbuddy.core import artwork, recycle, settings_store
 from musicbuddy.core import fetch as fetch_module
-from musicbuddy.core import recycle, settings_store
 from musicbuddy.core.album_lock import album_lock
+from musicbuddy.core.artwork import load_local_art
 from musicbuddy.core.limiter import ProviderBlocked
 from musicbuddy.core.quota import GIB, QuotaExceeded
 from musicbuddy.core.recycle import LOCK_NAME
@@ -265,6 +267,22 @@ def run_job(
         library.handle(db, job, settings)
 
 
+
+def write_flac_with_picture(path: Path, tags: dict[str, Any], picture_data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(TINY_FLAC)
+    audio = FLAC(str(path))
+    audio.clear()
+    for key, value in tags.items():
+        audio[key] = str(value)
+    picture = Picture()
+    picture.type = 3
+    picture.mime = "image/jpeg"
+    picture.data = picture_data
+    audio.add_picture(picture)
+    audio.save()
+
+
 def test_import_scan_is_offline_idempotent_and_reviews_missing_mbids(
     fresh_db_url: str,
     settings_factory: Any,
@@ -416,6 +434,164 @@ def test_import_scan_is_offline_idempotent_and_reviews_missing_mbids(
             assert (count_artists, count_albums, count_tracks) == (1, 1, 3)
 
 
+
+def test_import_backfills_and_clears_local_art_on_existing_album(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library_root = tmp_path / "library"
+    track_path = library_root / "Import Artist" / "Import Album" / "01 - One.flac"
+    write_flac(
+        track_path,
+        {
+            "TITLE": "One",
+            "ARTIST": "Import Artist",
+            "ALBUMARTIST": "Import Artist",
+            "ALBUM": "Import Album",
+            "TRACKNUMBER": "1",
+            "ISRC": "USAAA2400001",
+            "MUSICBRAINZ_TRACKID": "rec-mbid-1",
+        },
+    )
+    fake_mb = FakeMusicBrainzProvider()
+    monkeypatch.setattr(
+        library, "musicbrainz_provider_for", lambda db, settings: fake_mb
+    )
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(tmp_path / "staging"),
+    )
+
+    with migrated_factory(fresh_db_url) as factory:
+        job_id = create_job(factory, "import", {})
+        run_job(factory, job_id, settings)
+        with factory() as db:
+            album = db.scalar(select(Album))
+            assert album is not None
+            assert album.extra.get("local_art") is None
+            album_id = album.id
+
+        cover = track_path.parent / "COVER.JPG"
+        cover.write_bytes(b"\xff\xd8\xff\xe0cover")
+        run_job(factory, job_id, settings)
+        with factory() as db:
+            album = db.scalar(select(Album).where(Album.id == album_id))
+            assert album is not None
+            local_art = album.extra["local_art"]
+            assert local_art["source"] == "file"
+            assert local_art["name"] == "COVER.JPG"
+            assert album.cover is None
+
+        cover.unlink()
+        run_job(factory, job_id, settings)
+        with factory() as db:
+            album = db.scalar(select(Album).where(Album.id == album_id))
+            assert album is not None
+            assert "local_art" not in album.extra
+
+
+def test_import_flat_layout_uses_own_embedded_art_with_one_scan_and_bounded_probes(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library_root = tmp_path / "library"
+    flat_dir = library_root / "Flat"
+    flat_dir.mkdir(parents=True)
+    album_art: dict[str, bytes] = {}
+    album_tracks: dict[str, list[str]] = {}
+    for album_index in range(50):
+        title = f"Flat Album {album_index:02d}"
+        art = b"\xff\xd8\xff" + f"art-{album_index:02d}".encode() + b"\x00" * 8
+        album_art[title] = art
+        album_tracks[title] = []
+        for track_index in (1, 2):
+            name = f"{album_index:02d}-{track_index:02d}.flac"
+            write_flac_with_picture(
+                flat_dir / name,
+                {
+                    "TITLE": f"Track {album_index}-{track_index}",
+                    "ARTIST": "Flat Artist",
+                    "ALBUMARTIST": "Flat Artist",
+                    "ALBUM": title,
+                    "TRACKNUMBER": str(track_index),
+                    "MUSICBRAINZ_TRACKID": f"flat-rec-{album_index}-{track_index}",
+                },
+                art,
+            )
+            album_tracks[title].append(f"Flat/{name}")
+    (flat_dir / "cover.jpg").write_bytes(b"\xff\xd8\xffshared-sidecar")
+
+    fake_mb = FakeMusicBrainzProvider()
+    monkeypatch.setattr(
+        library, "musicbrainz_provider_for", lambda db, settings: fake_mb
+    )
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(tmp_path / "staging"),
+    )
+
+    original_scandir = os.scandir
+    scanned: list[str] = []
+
+    def counting_scandir(path: Any) -> Any:
+        scanned.append(os.fspath(path))
+        return original_scandir(path)
+
+    original_mutagen_file = library.MutagenFile
+    mutagen_opens = 0
+
+    def counting_mutagen_file(path: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal mutagen_opens
+        mutagen_opens += 1
+        return original_mutagen_file(path, *args, **kwargs)
+
+    original_embedded = artwork._embedded_picture
+    embedded_probes = 0
+
+    def counting_embedded(fd: int, suffix: str, file_size: int) -> bytes | None:
+        nonlocal embedded_probes
+        embedded_probes += 1
+        return original_embedded(fd, suffix, file_size)
+
+    monkeypatch.setattr(library, "MutagenFile", counting_mutagen_file)
+    monkeypatch.setattr(artwork, "_embedded_picture", counting_embedded)
+    monkeypatch.setattr(os, "scandir", counting_scandir)
+
+    with migrated_factory(fresh_db_url) as factory:
+        job_id = create_job(factory, "import", {})
+        run_job(factory, job_id, settings)
+        assert mutagen_opens <= 3 * 50
+        assert embedded_probes == 50
+        library_scans = Counter(
+            path
+            for path in scanned
+            if path in {str(library_root.resolve()), str(flat_dir.resolve())}
+        )
+        assert library_scans == Counter(
+            {str(library_root.resolve()): 1, str(flat_dir.resolve()): 1}
+        )
+        with factory() as db:
+            albums = db.scalars(
+                select(Album)
+                .where(Album.title.like("Flat Album %"))
+                .order_by(Album.id)
+            ).all()
+            assert len(albums) == 50
+            for album in albums:
+                local_art = album.extra["local_art"]
+                assert local_art["source"] == "embedded"
+                assert local_art["file"] in album_tracks[album.title]
+                loaded = load_local_art(library_root, album, local_art)
+                assert loaded is not None
+                assert loaded[0] == album_art[album.title]
+
+
 def test_import_pause_checkpoints_progress_and_resumes(
     fresh_db_url: str,
     settings_factory: Any,
@@ -435,6 +611,8 @@ def test_import_pause_checkpoints_progress_and_resumes(
                 "ISRC": f"USPAU240000{index}",
             },
         )
+    cover_path = library_root / "Pause Artist" / "Pause Album" / "cover.jpg"
+    cover_path.write_bytes(b"\xff\xd8\xffpause-cover")
     settings = settings_factory(
         database_url=fresh_db_url,
         library_path=str(library_root),
@@ -476,6 +654,9 @@ def test_import_pause_checkpoints_progress_and_resumes(
             assert job.status == "paused"
             assert job.progress == 50
             assert db.scalar(select(func.count(Track.id))) == 1
+            album = db.scalar(select(Album))
+            assert album is not None
+            assert "local_art" not in (album.extra or {})
 
             job.status = "running"
             db.commit()
@@ -486,6 +667,11 @@ def test_import_pause_checkpoints_progress_and_resumes(
             assert job is not None
             assert job.progress == 100
             assert db.scalar(select(func.count(Track.id))) == 2
+            album = db.scalar(select(Album))
+            assert album is not None
+            local_art = album.extra["local_art"]
+            assert local_art["source"] == "file"
+            assert local_art["name"] == "cover.jpg"
 
 
 def test_download_selects_edition_runs_mock_pipeline_updates_db_and_skips_completed(
@@ -730,6 +916,9 @@ def test_download_selects_edition_runs_mock_pipeline_updates_db_and_skips_comple
             assert album.extra["quality"] == "HI_RES_LOSSLESS"
             assert album.extra["explicit"] is True
             assert album.extra["plex_confirmed"] is True
+            local_art = album.extra["local_art"]
+            assert local_art["source"] == "file"
+            assert local_art["name"] == "cover.jpg"
 
             tracks = db.scalars(
                 select(Track).where(Track.album_id == album.id).order_by(Track.path)
@@ -841,6 +1030,141 @@ def test_artwork_rejection_continues_without_cover_and_warns(
             text = " ".join(warnings)
             assert "secret-token" not in text
             assert "token=" not in text
+
+
+def test_download_recovers_aside_album_and_replaces_it(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = CompletingSource([single_track_album()])
+    fake_mb = FakeMusicBrainzProvider(
+        recordings_by_isrc={"USSIN2400001": "rec-single-1"}
+    )
+    monkeypatch.setattr(library, "source_for", lambda db, settings: source)
+    monkeypatch.setattr(library, "musicbrainz_provider_for", lambda db, settings: fake_mb)
+    monkeypatch.setattr(library, "plex_library_provider_for", lambda settings: None)
+    monkeypatch.setattr(library, "process_track", write_processed_flac)
+
+    library_root = tmp_path / "library"
+    staging_root = tmp_path / "staging"
+    destination = library_root / "Single Artist" / "Single Album (2022)"
+    destination.mkdir(parents=True)
+    (destination / "old.flac").write_bytes(b"old-audio")
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(staging_root),
+        downloads_enabled=True,
+    )
+    with migrated_factory(fresh_db_url) as factory:
+        job_id = create_job(factory, "download", {"tidal_id": "5001"})
+        op_id = f"job{job_id}"
+        digest = hashlib.sha1(
+            destination.name.encode("utf-8")
+        ).hexdigest()[:12]
+        aside = destination.parent / f".mb-replace-{op_id}-{digest}"
+        intent = aside.with_name(aside.name + ".json")
+        destination.rename(aside)
+        intent.write_text(
+            json.dumps(
+                {
+                    "op_id": op_id,
+                    "destination": destination.name,
+                    "state": "aside",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        run_job(factory, job_id, settings)
+
+        assert (destination / "01 - Single Song.flac").is_file()
+        assert not (destination / "old.flac").exists()
+        assert not aside.exists()
+        assert not intent.exists()
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None
+            assert job.progress == 100
+            assert job.extra["phase"] == "confirmed"
+        recycle_entries = [
+            entry
+            for entry in (library_root / ".recycle").iterdir()
+            if entry.name != LOCK_NAME and not entry.name.endswith(".json")
+        ]
+        assert len(recycle_entries) == 1
+        assert (recycle_entries[0] / "old.flac").read_bytes() == b"old-audio"
+
+
+def test_download_fails_with_warning_on_replace_recovery_conflict(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = CompletingSource([single_track_album()])
+    fake_mb = FakeMusicBrainzProvider(
+        recordings_by_isrc={"USSIN2400001": "rec-single-1"}
+    )
+    monkeypatch.setattr(library, "source_for", lambda db, settings: source)
+    monkeypatch.setattr(library, "musicbrainz_provider_for", lambda db, settings: fake_mb)
+    monkeypatch.setattr(library, "plex_library_provider_for", lambda settings: None)
+    monkeypatch.setattr(library, "process_track", write_processed_flac)
+
+    library_root = tmp_path / "library"
+    staging_root = tmp_path / "staging"
+    destination = library_root / "Single Artist" / "Single Album (2022)"
+    destination.mkdir(parents=True)
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(staging_root),
+        downloads_enabled=True,
+    )
+    with migrated_factory(fresh_db_url) as factory:
+        job_id = create_job(factory, "download", {"tidal_id": "5001"})
+        op_id = f"job{job_id}"
+        digest = hashlib.sha1(
+            destination.name.encode("utf-8")
+        ).hexdigest()[:12]
+        aside = destination.parent / f".mb-replace-{op_id}-{digest}"
+        aside.mkdir()
+        (aside / "old.flac").write_bytes(b"old-audio")
+        intent = aside.with_name(aside.name + ".json")
+        intent.write_text(
+            json.dumps(
+                {
+                    "op_id": op_id,
+                    "destination": destination.name,
+                    "state": "placed",
+                }
+            ),
+            encoding="utf-8",
+        )
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None
+            job.status = "queued"
+            job.attempts = dispatch.MAX_ATTEMPTS - 1
+            job.claim_token = None
+            job.next_run = utcnow()
+            db.commit()
+
+        assert dispatch.run_next(settings) is True
+
+        assert list(destination.iterdir()) == []
+        assert (aside / "old.flac").read_bytes() == b"old-audio"
+        assert intent.is_file()
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None
+            assert job.status == "failed"
+            warnings = job_warnings(job)
+            assert any(
+                "Cannot recover placed album" in warning for warning in warnings
+            )
 
 
 def test_incomplete_album_fails_without_owning_tracks(
@@ -5586,6 +5910,98 @@ def test_tidal_artwork_uses_fetch_tidal_artwork(
     assert (album_dir / "cover.jpg").read_bytes() == b"\xff\xd8\xfftidal-cover"
 
 
+def test_download_start_fills_empty_album_cover(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cover_url = "https://resources.tidal.com/images/filled-cover.jpg"
+    album = single_track_album(
+        album_id="5902",
+        title="Cover Fill Album",
+        artist="Cover Fill Artist",
+        track_id="6902",
+        track_title="Cover Fill Song",
+        isrc="USFILL240001",
+        cover=cover_url,
+    )
+    source = CompletingSource([album])
+    fake_mb = FakeMusicBrainzProvider(
+        recordings_by_isrc={"USFILL240001": "fill-cover-mbid-1"}
+    )
+
+    def fake_publish(staged: Path, destination: Path) -> None:
+        shutil.copytree(staged, destination)
+
+    library_root = tmp_path / "library"
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(tmp_path / "staging"),
+        downloads_enabled=True,
+    )
+    with migrated_factory(fresh_db_url) as factory:
+        with factory() as db:
+            artist = Artist(
+                name="Cover Fill Artist",
+                tidal_id="7001",
+                monitored=False,
+                policy="all",
+                extra={},
+            )
+            db.add(artist)
+            db.flush()
+            db.add(
+                Album(
+                    artist_id=artist.id,
+                    title="Cover Fill Album",
+                    tidal_id="5902",
+                    kind="album",
+                    status="wanted",
+                    cover=None,
+                    extra={},
+                )
+            )
+            db.commit()
+
+        seen_covers: list[str | None] = []
+
+        def checking_process_track(
+            source_file: Path,
+            target: Path,
+            metadata: dict[str, Any],
+            cover: bytes | None = None,
+        ) -> None:
+            with factory() as check_db:
+                row = check_db.scalar(
+                    select(Album).where(Album.tidal_id == "5902")
+                )
+                seen_covers.append(row.cover if row is not None else None)
+            write_processed_flac(source_file, target, metadata, cover)
+
+        monkeypatch.setattr(library, "source_for", lambda db, settings: source)
+        monkeypatch.setattr(
+            library, "musicbrainz_provider_for", lambda db, settings: fake_mb
+        )
+        monkeypatch.setattr(library, "plex_library_provider_for", lambda settings: None)
+        monkeypatch.setattr(library, "process_track", checking_process_track)
+        monkeypatch.setattr(library, "publish_album", fake_publish)
+        monkeypatch.setattr(
+            library,
+            "_fetch_cover",
+            lambda db, url, settings: b"\xff\xd8\xffcover",
+        )
+        job_id = create_job(factory, "download", {"tidal_id": "5902"})
+        run_job(factory, job_id, settings)
+
+        assert seen_covers == [cover_url]
+        with factory() as db:
+            row = db.scalar(select(Album).where(Album.tidal_id == "5902"))
+            assert row is not None
+            assert row.cover == cover_url
+
+
 def test_provider_blocked_during_artwork_defers_job(
     fresh_db_url: str,
     settings_factory: Any,
@@ -5641,3 +6057,321 @@ def test_provider_blocked_during_artwork_defers_job(
             ).all()
             assert [run.status for run in runs] == ["deferred"]
     assert source.downloads == []
+
+
+def test_download_start_cover_backfill_lost_claim_writes_nothing(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cover_url = "https://resources.tidal.com/images/lost-claim-cover.jpg"
+    album = single_track_album(
+        album_id="5903",
+        title="Lost Claim Album",
+        artist="Lost Claim Artist",
+        track_id="6903",
+        track_title="Lost Claim Song",
+        isrc="USLOST240001",
+        cover=cover_url,
+    )
+    fake_mb = FakeMusicBrainzProvider(
+        recordings_by_isrc={"USLOST240001": "lost-claim-mbid-1"}
+    )
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(tmp_path / "library"),
+        staging_path=str(tmp_path / "staging"),
+        downloads_enabled=True,
+    )
+    with migrated_factory(fresh_db_url) as factory:
+        with factory() as db:
+            artist = Artist(
+                name="Lost Claim Artist",
+                tidal_id="7001",
+                monitored=False,
+                policy="all",
+                extra={},
+            )
+            db.add(artist)
+            db.flush()
+            db.add(
+                Album(
+                    artist_id=artist.id,
+                    title="Lost Claim Album",
+                    tidal_id="5903",
+                    kind="album",
+                    status="wanted",
+                    cover=None,
+                    extra={},
+                )
+            )
+            db.commit()
+        job_id = create_job(factory, "download", {"tidal_id": "5903"})
+
+        class LosingClaimSource(CompletingSource):
+            def album(self, album_id: str) -> dict[str, Any]:
+                detail = super().album(album_id)
+                with factory() as other:
+                    row = other.get(Job, job_id)
+                    assert row is not None
+                    row.status = "cancelled"
+                    other.commit()
+                return detail
+
+        source = LosingClaimSource([album])
+        monkeypatch.setattr(library, "source_for", lambda db, settings: source)
+        monkeypatch.setattr(
+            library, "musicbrainz_provider_for", lambda db, settings: fake_mb
+        )
+        monkeypatch.setattr(library, "plex_library_provider_for", lambda settings: None)
+
+        with pytest.raises(JobStopped) as excinfo:
+            run_job(factory, job_id, settings)
+        assert excinfo.value.status == "cancelled"
+        with factory() as db:
+            row = db.scalar(select(Album).where(Album.tidal_id == "5903"))
+            assert row is not None
+            assert row.cover is None
+
+
+def test_download_start_cover_backfill_stops_on_shutdown(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cover_url = "https://resources.tidal.com/images/shutdown-cover.jpg"
+    album = single_track_album(
+        album_id="5904",
+        title="Shutdown Cover Album",
+        artist="Shutdown Cover Artist",
+        track_id="6904",
+        track_title="Shutdown Cover Song",
+        isrc="USSHUT240001",
+        cover=cover_url,
+    )
+    source = CompletingSource([album])
+    fake_mb = FakeMusicBrainzProvider(
+        recordings_by_isrc={"USSHUT240001": "shutdown-cover-mbid-1"}
+    )
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(tmp_path / "library"),
+        staging_path=str(tmp_path / "staging"),
+        downloads_enabled=True,
+    )
+    with migrated_factory(fresh_db_url) as factory:
+        with factory() as db:
+            artist = Artist(
+                name="Shutdown Cover Artist",
+                tidal_id="7001",
+                monitored=False,
+                policy="all",
+                extra={},
+            )
+            db.add(artist)
+            db.flush()
+            db.add(
+                Album(
+                    artist_id=artist.id,
+                    title="Shutdown Cover Album",
+                    tidal_id="5904",
+                    kind="album",
+                    status="wanted",
+                    cover=None,
+                    extra={},
+                )
+            )
+            db.commit()
+        job_id = create_job(factory, "download", {"tidal_id": "5904"})
+        event = threading.Event()
+        event.set()
+        monkeypatch.setattr(control, "_shutdown_event", event)
+        monkeypatch.setattr(library, "source_for", lambda db, settings: source)
+        monkeypatch.setattr(
+            library, "musicbrainz_provider_for", lambda db, settings: fake_mb
+        )
+        monkeypatch.setattr(library, "plex_library_provider_for", lambda settings: None)
+
+        with pytest.raises(ShutdownRequested):
+            run_job(factory, job_id, settings)
+        with factory() as db:
+            row = db.scalar(select(Album).where(Album.tidal_id == "5904"))
+            assert row is not None
+            assert row.cover is None
+
+
+def test_download_start_cover_backfill_stops_on_shutdown_after_claim_lock(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cover_url = "https://resources.tidal.com/images/late-shutdown-cover.jpg"
+    album = single_track_album(
+        album_id="5905",
+        title="Late Shutdown Album",
+        artist="Late Shutdown Artist",
+        track_id="6905",
+        track_title="Late Shutdown Song",
+        isrc="USLATE240001",
+        cover=cover_url,
+    )
+    source = CompletingSource([album])
+    fake_mb = FakeMusicBrainzProvider(
+        recordings_by_isrc={"USLATE240001": "late-shutdown-mbid-1"}
+    )
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(tmp_path / "library"),
+        staging_path=str(tmp_path / "staging"),
+        downloads_enabled=True,
+    )
+    with migrated_factory(fresh_db_url) as factory:
+        with factory() as db:
+            artist = Artist(
+                name="Late Shutdown Artist",
+                tidal_id="7001",
+                monitored=False,
+                policy="all",
+                extra={},
+            )
+            db.add(artist)
+            db.flush()
+            db.add(
+                Album(
+                    artist_id=artist.id,
+                    title="Late Shutdown Album",
+                    tidal_id="5905",
+                    kind="album",
+                    status="wanted",
+                    cover=None,
+                    extra={},
+                )
+            )
+            db.commit()
+        job_id = create_job(factory, "download", {"tidal_id": "5905"})
+        event = threading.Event()
+        monkeypatch.setattr(control, "_shutdown_event", event)
+        original_revalidate = library._revalidate_job_claim
+
+        def revalidate_then_shutdown(
+            db: Session, job: Job, expected_token: str | None
+        ) -> None:
+            original_revalidate(db, job, expected_token)
+            event.set()
+
+        monkeypatch.setattr(
+            library, "_revalidate_job_claim", revalidate_then_shutdown
+        )
+        monkeypatch.setattr(library, "source_for", lambda db, settings: source)
+        monkeypatch.setattr(
+            library, "musicbrainz_provider_for", lambda db, settings: fake_mb
+        )
+        monkeypatch.setattr(library, "plex_library_provider_for", lambda settings: None)
+
+        with pytest.raises(ShutdownRequested):
+            run_job(factory, job_id, settings)
+        with factory() as db:
+            row = db.scalar(select(Album).where(Album.tidal_id == "5905"))
+            assert row is not None
+            assert row.cover is None
+
+
+def test_upgrade_install_preserves_existing_file_mode(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = CompletingSource(
+        [
+            single_track_album(
+                album_id="5910",
+                track_id="6910",
+                title="Mode Album",
+                artist="Mode Artist",
+                track_title="Mode Song",
+                isrc="USMOD2400001",
+            )
+        ]
+    )
+    fake_mb = FakeMusicBrainzProvider(
+        recordings_by_isrc={"USMOD2400001": "mode-mbid-1"}
+    )
+    monkeypatch.setattr(library, "source_for", lambda db, settings: source)
+    monkeypatch.setattr(library, "musicbrainz_provider_for", lambda db, settings: fake_mb)
+    monkeypatch.setattr(library, "plex_library_provider_for", lambda settings: None)
+    monkeypatch.setattr(library, "process_track", write_hi_res_processed_flac)
+
+    library_root = tmp_path / "library"
+    staging_root = tmp_path / "staging"
+    album_dir = library_root / "Mode Artist" / "Mode Album (2022)"
+    existing = album_dir / "01 - Mode Song.flac"
+    write_flac(
+        existing,
+        {
+            "TITLE": "Mode Song",
+            "ALBUM": "Mode Album",
+            "ALBUMARTIST": "Mode Artist",
+            "ARTIST": "Mode Artist",
+            "ISRC": "USMOD2400001",
+            "TIDAL_TRACK_ID": "6910",
+        },
+    )
+    existing.chmod(0o640)
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(staging_root),
+        downloads_enabled=True,
+    )
+    with migrated_factory(fresh_db_url) as factory:
+        job_id = create_job(
+            factory, "download", {"tidal_id": "5910"}, extra={"upgrade": True}
+        )
+        run_job(factory, job_id, settings)
+
+        assert FLAC(existing).info.sample_rate == 96000
+        assert stat.S_IMODE(existing.stat().st_mode) == 0o640
+
+
+def test_set_installed_mode_errno_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "installed.flac"
+    path.write_bytes(b"x")
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        def raise_eperm(fd_arg: int, mode: int) -> None:
+            raise PermissionError(errno.EPERM, "chmod not permitted")
+
+        monkeypatch.setattr(library.os, "fchmod", raise_eperm)
+        library._set_installed_mode(fd, 0o640, path)
+
+        def raise_eacces(fd_arg: int, mode: int) -> None:
+            raise PermissionError(errno.EACCES, "permission denied")
+
+        monkeypatch.setattr(library.os, "fchmod", raise_eacces)
+        with pytest.raises(PermissionError):
+            library._set_installed_mode(fd, 0o640, path)
+    finally:
+        os.close(fd)
+
+
+def test_replace_marker_is_not_treated_as_audio(tmp_path: Path) -> None:
+    album = tmp_path / "Artist" / "Album"
+    album.mkdir(parents=True)
+    track = album / "01 - Song.flac"
+    track.write_bytes(b"flac")
+    marker = album / ".mb-replace-op"
+    marker.write_text("job1", encoding="utf-8")
+
+    sidecar_index: dict[str, list[str]] = {}
+    found = library._iter_audio_files(album, sidecar_index)
+
+    assert [relative.as_posix() for _path, relative in found] == [
+        "01 - Song.flac"
+    ]
+    assert sidecar_index == {"": []}

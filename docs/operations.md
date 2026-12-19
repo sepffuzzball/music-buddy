@@ -99,6 +99,31 @@ sure Plex can read files MusicBuddy writes and vice versa. `fsGroupChangePolicy:
 OnRootMismatch` avoids a recursive chown on a large library. The worker needs
 more memory than the web pod because ffmpeg, flac and rsgain run there.
 
+### Network filesystems (SMB/NFS)
+
+Run `musicbuddy fscheck` inside the worker pod to verify the mounts:
+
+```sh
+kubectl exec -n musicbuddy deploy/musicbuddy-worker -- musicbuddy fscheck
+```
+
+`fscheck` tests a temporary `.mb-fscheck-*` directory under the library and
+staging paths and reports OK, FAIL or UNSUPPORTED for each operation. Pass a
+path to check only that path. It exits non-zero when an operation publishing
+requires will fail.
+
+NFSv4.1 or newer is recommended. Export the library so files are owned by the
+worker UID/GID, either with matching UID/GID or with
+`all_squash,anonuid=<worker uid>,anongid=<worker gid>`.
+
+SMB works with mount options `uid=<worker uid>,gid=<worker gid>,forceuid,forcegid,file_mode=0664,dir_mode=0775`
+(for example in `csi-driver-smb` `mountOptions`). MusicBuddy copies file data
+without preserving metadata and falls back to plain rename where `renameat2`
+is unsupported. On network filesystems, album replacement is not a single
+atomic swap: for a moment the old album folder is renamed aside to a hidden
+`.mb-replace-*` folder, and it is recovered automatically after a crash. Hard
+links fall back to copies.
+
 ## Secrets and configuration
 
 The base Secret name is `musicbuddy-secrets`. Never commit real values.

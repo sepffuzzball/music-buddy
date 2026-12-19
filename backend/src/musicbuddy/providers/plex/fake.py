@@ -2,8 +2,16 @@
 
 from __future__ import annotations
 
+import base64
+
 from musicbuddy.core.security import generate_token
 from musicbuddy.providers.plex import PlexAccount, PlexPin, PlexProviderError
+from musicbuddy.providers.plex.image import PlexImage
+
+TINY_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+h"
+    "HgAHggJ/PchI7wAAAABJRU5ErkJggg=="
+)
 
 
 class FakePlexProvider:
@@ -56,3 +64,25 @@ class FakePlexProvider:
         if pin_id is None:
             raise PlexProviderError("Unknown Plex PIN code")
         return self.authorize_pin(pin_id, account)
+
+
+class FakePlexImageProvider:
+    """Deterministic fake matching ``PlexImageProvider``."""
+
+    def __init__(
+        self,
+        *,
+        data: bytes = TINY_PNG,
+        content_type: str = "image/png",
+        error: Exception | None = None,
+    ) -> None:
+        self.data = data
+        self.content_type = content_type
+        self.error = error
+        self.paths: list[str] = []
+
+    async def fetch_image(self, path: str) -> PlexImage:
+        self.paths.append(path)
+        if self.error is not None:
+            raise self.error
+        return PlexImage(data=self.data, content_type=self.content_type)

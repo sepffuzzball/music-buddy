@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import argparse
 import copy
+import ctypes
+import errno
 import json
 import logging
 import logging.config
+import os
 import re
+import shutil
+import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import uvicorn
@@ -18,6 +25,7 @@ from uvicorn.logging import AccessFormatter, DefaultFormatter
 
 from musicbuddy.core import settings_store
 from musicbuddy.core.config import Settings, load_settings
+from musicbuddy.core.fsutil import DIRECTORY_FSYNC_ERRNOS
 from musicbuddy.db.session import (
     create_engine_from_url,
     make_session_factory,
@@ -327,6 +335,303 @@ def _migrate_and_seed(settings: Settings) -> None:
         engine.dispose()
 
 
+_FSCHECK_OK = "OK"
+_FSCHECK_FAIL = "FAIL"
+_FSCHECK_UNSUPPORTED = "UNSUPPORTED"
+_FSCHECK_INFO = "INFO"
+_FSCHECK_UNSUPPORTED_RENAME_ERRNOS = frozenset(
+    {errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP}
+)
+_FSCHECK_LINK_FALLBACK_ERRNOS = frozenset(
+    {errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK}
+)
+_FSCHECK_CHMOD_ERRNOS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP})
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+_RENAME_EXCHANGE = 2
+
+
+@dataclass
+class FsCheckResult:
+    check: str
+    status: str
+    errno_name: str
+    detail: str
+
+
+def _fscheck_errno_name(code: int | None) -> str:
+    if code is None:
+        return "-"
+    return errno.errorcode.get(code, str(code))
+
+
+def _fscheck_create_file(base: Path, name: str) -> Path:
+    path = base / name
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        os.write(fd, b"musicbuddy-fscheck")
+    finally:
+        os.close(fd)
+    return path
+
+
+def _fscheck_renameat2(base: Path, flags: int, label: str) -> FsCheckResult:
+    first = base / f"{label}-first"
+    second = base / f"{label}-second"
+    try:
+        first.write_bytes(b"first")
+        second.write_bytes(b"second")
+    except OSError as exc:
+        return FsCheckResult(label, _FSCHECK_FAIL, _fscheck_errno_name(exc.errno), str(exc))
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        return FsCheckResult(label, _FSCHECK_UNSUPPORTED, "ENOSYS", "renameat2 missing")
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    result = renameat2(
+        _AT_FDCWD,
+        os.fsencode(first),
+        _AT_FDCWD,
+        os.fsencode(second),
+        flags,
+    )
+    if result == 0:
+        return FsCheckResult(label, _FSCHECK_OK, "-", "supported")
+    code = ctypes.get_errno()
+    errno_name = _fscheck_errno_name(code)
+    if flags == _RENAME_NOREPLACE and code == errno.EEXIST:
+        return FsCheckResult(label, _FSCHECK_OK, "-", "supported (EEXIST as expected)")
+    if code in _FSCHECK_UNSUPPORTED_RENAME_ERRNOS:
+        return FsCheckResult(
+            label, _FSCHECK_UNSUPPORTED, errno_name, os.strerror(code)
+        )
+    return FsCheckResult(label, _FSCHECK_FAIL, errno_name, os.strerror(code))
+
+
+def _fscheck_target(
+    path: Path, library_path: Path, staging_path: Path
+) -> list[FsCheckResult]:
+    base = path / f".mb-fscheck-{uuid.uuid4().hex}"
+    try:
+        base.mkdir()
+    except OSError as exc:
+        return [
+            FsCheckResult(
+                "temp directory",
+                _FSCHECK_FAIL,
+                _fscheck_errno_name(exc.errno),
+                str(exc),
+            )
+        ]
+    results: list[FsCheckResult] = []
+    try:
+        try:
+            probe = base / "probe.bin"
+            fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            try:
+                os.write(fd, b"musicbuddy-fscheck")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            results.append(
+                FsCheckResult(
+                    "create+write+file fsync",
+                    _FSCHECK_FAIL,
+                    _fscheck_errno_name(exc.errno),
+                    str(exc),
+                )
+            )
+        else:
+            results.append(
+                FsCheckResult("create+write+file fsync", _FSCHECK_OK, "-", "ok")
+            )
+
+        try:
+            chmod_file = _fscheck_create_file(base, "chmod.bin")
+            os.chmod(chmod_file, 0o600)
+        except OSError as exc:
+            status = (
+                _FSCHECK_UNSUPPORTED
+                if exc.errno in _FSCHECK_CHMOD_ERRNOS
+                else _FSCHECK_FAIL
+            )
+            results.append(
+                FsCheckResult(
+                    "chmod", status, _fscheck_errno_name(exc.errno), str(exc)
+                )
+            )
+        else:
+            results.append(FsCheckResult("chmod", _FSCHECK_OK, "-", "ok"))
+
+        try:
+            owner_file = base / "probe.bin"
+            if not owner_file.exists():
+                owner_file = _fscheck_create_file(base, "owner.bin")
+            info = os.stat(owner_file)
+            process = f"{os.getuid()}:{os.getgid()}"
+            owner = f"{info.st_uid}:{info.st_gid}"
+            if owner == process:
+                results.append(
+                    FsCheckResult(
+                        "owner uid:gid",
+                        _FSCHECK_OK,
+                        "-",
+                        f"file {owner} matches process {process}",
+                    )
+                )
+            else:
+                results.append(
+                    FsCheckResult(
+                        "owner uid:gid",
+                        _FSCHECK_INFO,
+                        "-",
+                        f"file {owner} differs from process {process}",
+                    )
+                )
+        except OSError as exc:
+            results.append(
+                FsCheckResult(
+                    "owner uid:gid",
+                    _FSCHECK_FAIL,
+                    _fscheck_errno_name(exc.errno),
+                    str(exc),
+                )
+            )
+
+        try:
+            link_source = _fscheck_create_file(base, "link-source.bin")
+            os.link(link_source, base / "link-target.bin")
+        except OSError as exc:
+            status = (
+                _FSCHECK_UNSUPPORTED
+                if exc.errno in _FSCHECK_LINK_FALLBACK_ERRNOS
+                else _FSCHECK_FAIL
+            )
+            results.append(
+                FsCheckResult(
+                    "hard link", status, _fscheck_errno_name(exc.errno), str(exc)
+                )
+            )
+        else:
+            results.append(FsCheckResult("hard link", _FSCHECK_OK, "-", "ok"))
+
+        try:
+            rename_source = _fscheck_create_file(base, "rename-source.bin")
+            os.rename(rename_source, base / "rename-target.bin")
+        except OSError as exc:
+            results.append(
+                FsCheckResult(
+                    "rename",
+                    _FSCHECK_FAIL,
+                    _fscheck_errno_name(exc.errno),
+                    str(exc),
+                )
+            )
+        else:
+            results.append(FsCheckResult("rename", _FSCHECK_OK, "-", "ok"))
+
+        results.append(
+            _fscheck_renameat2(base, _RENAME_NOREPLACE, "renameat2 NOREPLACE")
+        )
+        results.append(
+            _fscheck_renameat2(base, _RENAME_EXCHANGE, "renameat2 EXCHANGE")
+        )
+
+        try:
+            dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            dir_fd = os.open(base, dir_flags)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError as exc:
+            status = (
+                _FSCHECK_UNSUPPORTED
+                if exc.errno in DIRECTORY_FSYNC_ERRNOS
+                else _FSCHECK_FAIL
+            )
+            results.append(
+                FsCheckResult(
+                    "directory fsync",
+                    status,
+                    _fscheck_errno_name(exc.errno),
+                    str(exc),
+                )
+            )
+        else:
+            results.append(FsCheckResult("directory fsync", _FSCHECK_OK, "-", "ok"))
+
+        try:
+            library_dev = os.stat(library_path).st_dev
+            staging_dev = os.stat(staging_path).st_dev
+        except OSError as exc:
+            results.append(
+                FsCheckResult(
+                    "cross-device (staging -> library)",
+                    _FSCHECK_UNSUPPORTED,
+                    _fscheck_errno_name(exc.errno),
+                    str(exc),
+                )
+            )
+        else:
+            if library_dev == staging_dev:
+                detail = f"same device ({library_dev})"
+            else:
+                detail = (
+                    f"different devices (staging {staging_dev}, library {library_dev})"
+                )
+            results.append(
+                FsCheckResult(
+                    "cross-device (staging -> library)",
+                    _FSCHECK_OK,
+                    "-",
+                    detail,
+                )
+            )
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    return results
+
+
+def _print_fscheck_table(label: str, results: list[FsCheckResult]) -> None:
+    print(f"Filesystem check: {label}")
+    rows = [
+        (result.check, result.status, result.errno_name, result.detail)
+        for result in results
+    ]
+    headers = ("check", "status", "errno", "detail")
+    widths = [
+        max(len(headers[index]), *(len(row[index]) for row in rows))
+        for index in range(len(headers))
+    ]
+    print("  ".join(headers[index].ljust(widths[index]) for index in range(4)))
+    print("  ".join("-" * widths[index] for index in range(4)))
+    for row in rows:
+        print("  ".join(row[index].ljust(widths[index]) for index in range(4)))
+    print()
+
+
+def _run_fscheck(
+    targets: list[Path], library_path: Path, staging_path: Path
+) -> int:
+    exit_code = 0
+    for target in targets:
+        results = _fscheck_target(target, library_path, staging_path)
+        _print_fscheck_table(str(target), results)
+        if any(result.status == _FSCHECK_FAIL for result in results):
+            exit_code = 1
+    return exit_code
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="musicbuddy")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -336,6 +641,10 @@ def build_parser() -> argparse.ArgumentParser:
     migrate = sub.add_parser("migrate", help="Run database migrations")
     migrate.add_argument("--noop", action="store_true", help=argparse.SUPPRESS)
     sub.add_parser("worker", help="Run the Procrastinate worker")
+    fscheck = sub.add_parser(
+        "fscheck", help="Check filesystem support for library publishing"
+    )
+    fscheck.add_argument("path", nargs="?", default=None)
     return parser
 
 
@@ -357,6 +666,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         _migrate_and_seed(settings)
         run_worker(settings.database_url)
         return 0
+    if args.command == "fscheck":
+        library_path = Path(settings.library_path)
+        staging_path = Path(settings.staging_path)
+        targets = [Path(args.path)] if args.path is not None else [library_path, staging_path]
+        return _run_fscheck(targets, library_path, staging_path)
     return 2
 
 

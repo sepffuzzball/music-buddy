@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import errno
+import stat
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1318,6 +1320,486 @@ def test_metadata_artwork_falls_back_to_next_source(
     audio = FLAC(str(library / track.path))
     assert any(picture.data == COVER_BYTES for picture in audio.pictures)
     assert (library / "Artist" / "Album" / "cover.jpg").read_bytes() == COVER_BYTES
+
+
+
+@pytest.mark.parametrize("has_cover_file", [True, False])
+def test_metadata_verify_skips_fetch_and_keeps_local_art(
+    db: Session,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    has_cover_file: bool,
+) -> None:
+    library = tmp_path / "library"
+    settings = settings_factory(library_path=str(library))
+    settings_store.update(
+        db,
+        {
+            "metadata": {
+                "nights": 1,
+                "autofix": ["artwork"],
+                "authority": {"artwork": ["tidal", "coverartarchive"]},
+            }
+        },
+        app_key=settings.app_key,
+    )
+    stale_art = {"source": "file", "name": "stale.jpg", "mtime": 1, "size": 2}
+    _artist, album = make_album(
+        db,
+        mbid="rel-1",
+        tidal_id="2001",
+        extra={"explicit": False, "local_art": stale_art},
+    )
+    track = make_track(
+        db,
+        album,
+        title="Track",
+        path_text="Artist/Album/01 - Track.flac",
+        mbid="rec-1",
+        extra={"disc_number": 1, "track_number": 1},
+    )
+    file_path = library / track.path
+    tags = {
+        "TITLE": "Track",
+        "TRACKNUMBER": "1",
+        "DISCNUMBER": "1",
+        "MUSICBRAINZ_ALBUMID": "rel-1",
+        "MUSICBRAINZ_TRACKID": "rec-1",
+        "MUSICBRAINZ_RECORDINGID": "rec-1",
+    }
+    if has_cover_file:
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_bytes(TINY_FLAC)
+        write_flac(file_path, tags)
+        cover = file_path.parent / "cover.jpg"
+        cover.write_bytes(COVER_BYTES)
+    else:
+        write_flac(file_path, tags, pictures=[(3, COVER_BYTES)])
+    db.commit()
+
+    fake_mb = FakeMusicBrainzProvider(
+        releases_by_mbid={"rel-1": mb_release(title="Track", mbid="rec-1")}
+    )
+    fake_tidal = FakeSourceProvider(albums=[tidal_album(explicit=False)])
+    monkeypatch.setattr(
+        metadata, "musicbrainz_provider_for", lambda db_arg, settings_arg: fake_mb
+    )
+    monkeypatch.setattr(
+        metadata, "source_for", lambda db_arg, settings_arg: fake_tidal
+    )
+
+    def unexpected_fetch(*args: Any, **kwargs: Any) -> bytes:
+        raise AssertionError("artwork fetched despite local art")
+
+    monkeypatch.setattr(metadata, "fetch_tidal_artwork", unexpected_fetch)
+    monkeypatch.setattr(metadata, "fetch_bytes", unexpected_fetch)
+
+    metadata.handle(db, make_job(db), settings)
+
+    db.refresh(album)
+    assert album.cover is None
+    local_art = album.extra["local_art"]
+    if has_cover_file:
+        assert local_art["source"] == "file"
+        assert local_art["name"] == "cover.jpg"
+        assert (file_path.parent / "cover.jpg").read_bytes() == COVER_BYTES
+    else:
+        assert local_art["source"] == "embedded"
+        assert local_art["file"] == "Artist/Album/01 - Track.flac"
+        assert not (file_path.parent / "cover.jpg").exists()
+
+def test_metadata_verify_disc_local_cover_prevents_fetch(
+    db: Session,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library = tmp_path / "library"
+    settings = settings_factory(library_path=str(library))
+    settings_store.update(
+        db,
+        {
+            "metadata": {
+                "nights": 1,
+                "autofix": ["artwork"],
+                "authority": {"artwork": ["tidal", "coverartarchive"]},
+            }
+        },
+        app_key=settings.app_key,
+    )
+    _artist, album = make_album(
+        db,
+        mbid="rel-1",
+        tidal_id="2001",
+        extra={"explicit": False},
+    )
+    track = make_track(
+        db,
+        album,
+        title="Track",
+        path_text="Artist/Album/Disc 1/01 - Track.flac",
+        mbid="rec-1",
+        extra={"disc_number": 1, "track_number": 1},
+    )
+    file_path = library / track.path
+    write_flac(
+        file_path,
+        {
+            "TITLE": "Track",
+            "TRACKNUMBER": "1",
+            "DISCNUMBER": "1",
+            "MUSICBRAINZ_ALBUMID": "rel-1",
+            "MUSICBRAINZ_TRACKID": "rec-1",
+            "MUSICBRAINZ_RECORDINGID": "rec-1",
+        },
+    )
+    disc_cover = file_path.parent / "cover.jpg"
+    disc_cover.write_bytes(COVER_BYTES)
+    db.commit()
+
+    fake_mb = FakeMusicBrainzProvider(
+        releases_by_mbid={"rel-1": mb_release(title="Track", mbid="rec-1")}
+    )
+    fake_tidal = FakeSourceProvider(albums=[tidal_album(explicit=False)])
+    monkeypatch.setattr(
+        metadata, "musicbrainz_provider_for", lambda db_arg, settings_arg: fake_mb
+    )
+    monkeypatch.setattr(metadata, "source_for", lambda db_arg, settings_arg: fake_tidal)
+
+    def unexpected_fetch(*args: Any, **kwargs: Any) -> bytes:
+        raise AssertionError("artwork fetched despite disc-local cover")
+
+    monkeypatch.setattr(metadata, "fetch_tidal_artwork", unexpected_fetch)
+    monkeypatch.setattr(metadata, "fetch_bytes", unexpected_fetch)
+
+    metadata.handle(db, make_job(db), settings)
+
+    db.refresh(album)
+    assert album.cover is None
+    assert disc_cover.read_bytes() == COVER_BYTES
+    assert not (library / "Artist" / "Album" / "cover.jpg").exists()
+    local_art = album.extra["local_art"]
+    assert local_art["source"] == "file"
+    assert local_art["name"] == "Disc 1/cover.jpg"
+
+
+def test_metadata_verify_cover_appearing_during_install_is_not_overwritten(
+    db: Session,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library = tmp_path / "library"
+    settings = settings_factory(library_path=str(library))
+    settings_store.update(
+        db,
+        {
+            "metadata": {
+                "nights": 1,
+                "autofix": ["artwork"],
+                "authority": {"artwork": ["tidal", "coverartarchive"]},
+            }
+        },
+        app_key=settings.app_key,
+    )
+    _artist, album = make_album(
+        db,
+        mbid="rel-1",
+        tidal_id="2001",
+        extra={"explicit": False},
+    )
+    track = make_track(
+        db,
+        album,
+        title="Track",
+        path_text="Artist/Album/01 - Track.flac",
+        mbid="rec-1",
+        extra={"disc_number": 1, "track_number": 1},
+    )
+    file_path = library / track.path
+    write_flac(
+        file_path,
+        {
+            "TITLE": "Track",
+            "TRACKNUMBER": "1",
+            "DISCNUMBER": "1",
+            "MUSICBRAINZ_ALBUMID": "rel-1",
+            "MUSICBRAINZ_TRACKID": "rec-1",
+            "MUSICBRAINZ_RECORDINGID": "rec-1",
+        },
+    )
+    db.commit()
+
+    fake_mb = FakeMusicBrainzProvider(
+        releases_by_mbid={"rel-1": mb_release(title="Track", mbid="rec-1")}
+    )
+    fake_tidal = FakeSourceProvider(albums=[tidal_album(explicit=False)])
+    monkeypatch.setattr(
+        metadata, "musicbrainz_provider_for", lambda db_arg, settings_arg: fake_mb
+    )
+    monkeypatch.setattr(metadata, "source_for", lambda db_arg, settings_arg: fake_tidal)
+    monkeypatch.setattr(
+        metadata,
+        "fetch_tidal_artwork",
+        lambda db_arg, settings_arg, url, *, max_bytes: COVER_BYTES,
+    )
+    existing_cover = b"\xff\xd8\xffexisting-cover"
+    real_write = metadata._write_cover_file
+
+    def racing_write(album_dir: Path, cover: bytes) -> bool:
+        album_dir.mkdir(parents=True, exist_ok=True)
+        (album_dir / "cover.jpg").write_bytes(existing_cover)
+        return real_write(album_dir, cover)
+
+    monkeypatch.setattr(metadata, "_write_cover_file", racing_write)
+
+    metadata.handle(db, make_job(db), settings)
+
+    db.refresh(album)
+    cover_path = library / "Artist" / "Album" / "cover.jpg"
+    assert cover_path.read_bytes() == existing_cover
+    assert album.cover == "https://resources.tidal.com/cover.jpg"
+    local_art = album.extra["local_art"]
+    assert local_art["source"] == "file"
+    assert local_art["name"] == "cover.jpg"
+    assert local_art["size"] == len(existing_cover)
+
+
+def test_write_cover_file_fallback_keeps_competing_cover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    album_dir = tmp_path / "album"
+    album_dir.mkdir()
+    destination = album_dir / "cover.jpg"
+    existing_cover = b"\xff\xd8\xffexisting-cover"
+
+    def racing_link(source: Path, target: Path) -> None:
+        Path(target).write_bytes(existing_cover)
+        raise OSError(errno.EPERM, "link unsupported")
+
+    monkeypatch.setattr(metadata.os, "link", racing_link)
+
+    metadata._write_cover_file(album_dir, COVER_BYTES)
+
+    assert destination.read_bytes() == existing_cover
+    assert not list(album_dir.glob(".*.tmp"))
+
+
+def test_write_cover_file_modes_and_fallback_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link_dir = tmp_path / "link"
+    link_dir.mkdir()
+    metadata._write_cover_file(link_dir, COVER_BYTES)
+    linked_cover = link_dir / "cover.jpg"
+    assert linked_cover.read_bytes() == COVER_BYTES
+    assert stat.S_IMODE(linked_cover.stat().st_mode) == 0o644
+
+    fallback_dir = tmp_path / "fallback"
+    fallback_dir.mkdir()
+    png_cover = b"\x89PNG\r\n\x1a\npng-cover"
+
+    def unsupported_link(source: Path, target: Path) -> None:
+        raise OSError(errno.EPERM, "link unsupported")
+
+    monkeypatch.setattr(metadata.os, "link", unsupported_link)
+    metadata._write_cover_file(fallback_dir, png_cover)
+    fallback_cover = fallback_dir / "cover.png"
+    assert fallback_cover.read_bytes() == png_cover
+    assert stat.S_IMODE(fallback_cover.stat().st_mode) == 0o644
+
+
+def test_write_cover_file_link_eexist_keeps_existing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    album_dir = tmp_path / "album"
+    album_dir.mkdir()
+    destination = album_dir / "cover.jpg"
+    existing_cover = b"\xff\xd8\xffexisting-cover"
+    destination.write_bytes(existing_cover)
+
+    def eexist_link(source: Path, target: Path) -> None:
+        raise FileExistsError(errno.EEXIST, "exists", str(target))
+
+    def unexpected_rename(source: Path, target: Path) -> None:
+        raise AssertionError("rename attempted after link EEXIST")
+
+    monkeypatch.setattr(metadata.os, "link", eexist_link)
+    monkeypatch.setattr(
+        metadata.pipeline_audio, "rename_noreplace_strict", unexpected_rename
+    )
+
+    assert metadata._write_cover_file(album_dir, COVER_BYTES) is True
+    assert destination.read_bytes() == existing_cover
+    assert not list(album_dir.glob(".*.tmp"))
+
+
+def test_write_cover_file_skips_when_link_and_noreplace_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    album_dir = tmp_path / "album"
+    album_dir.mkdir()
+    destination = album_dir / "cover.jpg"
+    existing_cover = b"\xff\xd8\xffexisting-cover"
+    destination.write_bytes(existing_cover)
+
+    def unsupported_link(source: Path, target: Path) -> None:
+        raise OSError(errno.EPERM, "link unsupported")
+
+    def unsupported_rename(source: Path, target: Path) -> None:
+        raise OSError(errno.ENOTSUP, "noreplace unsupported")
+
+    monkeypatch.setattr(metadata.os, "link", unsupported_link)
+    monkeypatch.setattr(
+        metadata.pipeline_audio, "rename_noreplace_strict", unsupported_rename
+    )
+
+    assert metadata._write_cover_file(album_dir, COVER_BYTES) is False
+    assert destination.read_bytes() == existing_cover
+    assert not list(album_dir.glob(".*.tmp"))
+
+
+def test_metadata_verify_cover_install_unsupported_warns_and_keeps_review_open(
+    db: Session,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library = tmp_path / "library"
+    settings = settings_factory(library_path=str(library))
+    settings_store.update(
+        db,
+        {
+            "metadata": {
+                "nights": 1,
+                "autofix": ["artwork"],
+                "authority": {"artwork": ["tidal"]},
+            }
+        },
+        app_key=settings.app_key,
+    )
+    _artist, album = make_album(
+        db,
+        mbid="rel-1",
+        tidal_id="2001",
+        extra={"explicit": False},
+    )
+    track = make_track(
+        db,
+        album,
+        title="Track",
+        path_text="Artist/Album/01 - Track.flac",
+        mbid="rec-1",
+        extra={"disc_number": 1, "track_number": 1},
+    )
+    write_flac(
+        library / track.path,
+        {
+            "TITLE": "Track",
+            "TRACKNUMBER": "1",
+            "DISCNUMBER": "1",
+            "MUSICBRAINZ_ALBUMID": "rel-1",
+            "MUSICBRAINZ_TRACKID": "rec-1",
+            "MUSICBRAINZ_RECORDINGID": "rec-1",
+        },
+    )
+    db.commit()
+
+    fake_mb = FakeMusicBrainzProvider(
+        releases_by_mbid={"rel-1": mb_release(title="Track", mbid="rec-1")}
+    )
+    fake_tidal = FakeSourceProvider(albums=[tidal_album(explicit=False)])
+    monkeypatch.setattr(
+        metadata, "musicbrainz_provider_for", lambda db_arg, settings_arg: fake_mb
+    )
+    monkeypatch.setattr(
+        metadata, "source_for", lambda db_arg, settings_arg: fake_tidal
+    )
+    monkeypatch.setattr(
+        metadata,
+        "fetch_tidal_artwork",
+        lambda db_arg, settings_arg, url, *, max_bytes: COVER_BYTES,
+    )
+
+    def unsupported_link(source: Path, target: Path) -> None:
+        raise OSError(errno.EPERM, "link unsupported")
+
+    def unsupported_rename(source: Path, target: Path) -> None:
+        raise OSError(errno.ENOTSUP, "noreplace unsupported")
+
+    monkeypatch.setattr(metadata.os, "link", unsupported_link)
+    monkeypatch.setattr(
+        metadata.pipeline_audio, "rename_noreplace_strict", unsupported_rename
+    )
+
+    job = make_job(db)
+    metadata.handle(db, job, settings)
+
+    db.refresh(album)
+    db.refresh(job)
+    assert not (library / "Artist" / "Album" / "cover.jpg").exists()
+    assert album.cover is None
+    assert "artwork_source" not in (album.extra or {})
+    warnings = job.extra.get("warnings")
+    assert isinstance(warnings, list)
+    assert (
+        f"album {album.id}: cover not written; the filesystem can't create "
+        "files without risking overwrites"
+    ) in warnings
+    item = db.scalar(select(ReviewItem).where(ReviewItem.field == "artwork"))
+    assert item is not None
+    assert item.status == "open"
+
+
+def test_rewrite_track_tolerates_eperm_fchmod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "track.flac"
+    write_flac(path, {"TITLE": "Old Title"})
+
+    def failing_fchmod(fd: int, mode: int) -> None:
+        del fd, mode
+        raise OSError(errno.EPERM, "not permitted")
+
+    monkeypatch.setattr(metadata.os, "fchmod", failing_fchmod)
+
+    metadata._rewrite_track(path, {"TITLE": ["New Title"]}, None)
+
+    assert FLAC(str(path))["TITLE"] == ["New Title"]
+    assert [entry.name for entry in tmp_path.iterdir()] == ["track.flac"]
+
+
+def test_rewrite_track_propagates_eacces_fchmod_and_keeps_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "track.flac"
+    write_flac(path, {"TITLE": "Old Title"})
+    original = path.read_bytes()
+
+    def failing_fchmod(fd: int, mode: int) -> None:
+        del fd, mode
+        raise OSError(errno.EACCES, "permission denied")
+
+    monkeypatch.setattr(metadata.os, "fchmod", failing_fchmod)
+
+    with pytest.raises(OSError):
+        metadata._rewrite_track(path, {"TITLE": ["New Title"]}, None)
+
+    assert path.read_bytes() == original
+    assert FLAC(str(path))["TITLE"] == ["Old Title"]
+    assert [entry.name for entry in tmp_path.iterdir()] == ["track.flac"]
+
+
+def test_rewrite_track_preserves_file_mode(tmp_path: Path) -> None:
+    path = tmp_path / "track.flac"
+    write_flac(path, {"TITLE": "Old Title"})
+    path.chmod(0o640)
+
+    metadata._rewrite_track(path, {"TITLE": ["New Title"]}, None)
+
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert FLAC(str(path))["TITLE"] == ["New Title"]
 
 
 def test_metadata_artwork_failure_warns_and_keeps_verified_at(

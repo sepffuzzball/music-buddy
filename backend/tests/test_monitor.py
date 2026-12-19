@@ -50,6 +50,7 @@ def _album(
     artist: str = "Test Artist",
     date: str = "2026-06-01",
     kind: str = "album",
+    cover: str | None = None,
     tracks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return {
@@ -57,7 +58,7 @@ def _album(
         "title": title,
         "artist": artist,
         "artist_id": artist_id,
-        "cover": None,
+        "cover": cover,
         "date": date,
         "kind": kind,
         "year": int(date[:4]),
@@ -180,6 +181,9 @@ def test_availability_check_enqueues_download_and_notification(
     albums = db.scalars(select(Album).where(Album.tidal_id == "2001")).all()
     assert len(albums) == 1
     assert albums[0].status == "wanted"
+    assert albums[0].cover == (
+        "https://resources.tidal.com/images/11111111-1111-1111-1111-111111111111/640x640.jpg"
+    )
 
     notifications = db.scalars(
         select(Notification).where(Notification.kind == "new_release")
@@ -187,6 +191,68 @@ def test_availability_check_enqueues_download_and_notification(
     assert len(notifications) == 1
     assert notifications[0].dedupe_key == f"release:{release.id}:available"
     assert notifications[0].delivered_at is None
+
+
+def test_availability_check_preserves_existing_album_cover(
+    db: Session,
+    settings_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = settings_factory()
+    now = utcnow()
+    artist = Artist(
+        name="Cover Keep Artist", tidal_id="1001", monitored=True, extra={}
+    )
+    db.add(artist)
+    db.flush()
+    existing = Album(
+        artist_id=artist.id,
+        title="Northern Lights",
+        tidal_id="2001",
+        kind="album",
+        status="wanted",
+        cover="https://existing.test/keep.jpg",
+        extra={},
+    )
+    db.add(existing)
+    release = Release(
+        artist_id=artist.id,
+        title="Northern Lights",
+        kind="album",
+        release_date=now.date(),
+        source="musicbrainz",
+        tidal_id="2001",
+        status="announced",
+        first_check=now - timedelta(days=1),
+        next_check=now - timedelta(hours=1),
+        extra={},
+    )
+    db.add(release)
+    db.flush()
+    job = Job(
+        kind="availability_check",
+        status="running",
+        claim_token="cover-token",
+        payload={"release_id": release.id},
+    )
+    db.add(job)
+    db.commit()
+
+    fake_tidal = FakeSourceProvider()
+    monkeypatch.setattr(monitor, "source_for", lambda db_arg, settings_arg: fake_tidal)
+    monkeypatch.setattr(
+        monitor,
+        "musicbrainz_provider_for",
+        lambda db_arg, settings_arg: FakeMusicBrainzProvider(),
+    )
+    monkeypatch.setattr(
+        monitor,
+        "listenbrainz_provider_for",
+        lambda settings_arg: FakeListenBrainzProvider(),
+    )
+    monitor.handle(db, job, settings)
+    db.refresh(existing)
+    assert existing.cover == "https://existing.test/keep.jpg"
 
 
 def test_availability_check_preserves_existing_download_release_id_extra(
@@ -743,6 +809,62 @@ def test_discography_sync_queues_download_with_origin_release_id(
     assert len(downloads) == 1
     assert downloads[0].payload == {"tidal_id": "4200"}
     assert downloads[0].extra.get("release_id") == releases[0].id
+
+
+def test_discography_sync_sets_new_cover_and_preserves_existing_cover(
+    db: Session,
+    settings_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = settings_factory()
+    today = utcnow().date()
+    artist = Artist(name="Cover Sync Artist", tidal_id="1001", monitored=True, extra={})
+    db.add(artist)
+    db.flush()
+    existing = Album(
+        artist_id=artist.id,
+        title="Existing Cover Album",
+        tidal_id="4400",
+        kind="album",
+        status="wanted",
+        cover="https://existing.test/cover.jpg",
+        extra={},
+    )
+    db.add(existing)
+    job = Job(
+        kind="discography_sync",
+        status="running",
+        claim_token="sync-token",
+        payload={"artist_id": artist.id},
+    )
+    db.add(job)
+    db.commit()
+    new_cover = "https://resources.tidal.com/images/new-album.jpg"
+    fake = _NoPageSource(
+        albums=[
+            _album(
+                "4400",
+                "Existing Cover Album",
+                date=today.isoformat(),
+                cover="https://resources.tidal.com/replace.jpg",
+            ),
+            _album(
+                "4401",
+                "New Cover Album",
+                date=today.isoformat(),
+                cover=new_cover,
+            ),
+        ]
+    )
+    monkeypatch.setattr(monitor, "source_for", lambda db_arg, settings_arg: fake)
+    monitor.handle(db, job, settings)
+
+    existing_after = db.scalar(select(Album).where(Album.tidal_id == "4400"))
+    new_album = db.scalar(select(Album).where(Album.tidal_id == "4401"))
+    assert existing_after is not None
+    assert existing_after.cover == "https://existing.test/cover.jpg"
+    assert new_album is not None
+    assert new_album.cover == new_cover
 
 
 def test_discography_sync_heartbeats_on_each_fetched_page(
@@ -1695,3 +1817,120 @@ def test_availability_check_marks_not_on_tidal_after_window(
     assert album.release_date == release_date
     count = db.scalar(select(func.count(Notification.id)))
     assert count == 0
+
+
+def test_release_check_carries_tidal_cover_to_wanted_album(
+    db: Session,
+    settings_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = settings_factory()
+    future = (utcnow() + timedelta(days=30)).date()
+    cover = "https://resources.tidal.com/images/future-cover.jpg"
+    artist = Artist(
+        name="Tidal Cover Artist",
+        mbid="mbid-cover",
+        tidal_id="1001",
+        monitored=True,
+        policy="all",
+        extra={},
+    )
+    db.add(artist)
+    db.commit()
+    fake_tidal = FakeSourceProvider(
+        albums=[
+            _album(
+                "9101",
+                "Covered Future",
+                artist_id="1001",
+                artist=artist.name,
+                date=future.isoformat(),
+                cover=cover,
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        monitor, "source_for", lambda db_arg, settings_arg: fake_tidal
+    )
+    monkeypatch.setattr(
+        monitor,
+        "musicbrainz_provider_for",
+        lambda db_arg, settings_arg: FakeMusicBrainzProvider(
+            release_groups_by_artist={
+                "mbid-cover": [
+                    {
+                        "id": "rg-cover",
+                        "title": "Covered Future",
+                        "primary-type": "Album",
+                        "secondary-types": [],
+                        "first-release-date": future.isoformat(),
+                    }
+                ]
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        monitor,
+        "listenbrainz_provider_for",
+        lambda settings_arg: FakeListenBrainzProvider(),
+    )
+    job = Job(
+        kind="release_check",
+        status="running",
+        claim_token="release-cover-token",
+        payload={},
+    )
+    db.add(job)
+    db.commit()
+
+    monitor.handle(db, job, settings)
+    album = db.scalar(select(Album).where(Album.tidal_id == "9101"))
+    assert album is not None
+    assert album.title == "Covered Future"
+    assert album.cover == cover
+    release = db.scalar(select(Release).where(Release.album_id == album.id))
+    assert release is not None
+    assert release.mbid == "rg-cover"
+
+
+def test_fill_album_cover_if_empty_does_not_overwrite_concurrent_fill(
+    db: Session, database_url: str
+) -> None:
+    artist = Artist(name="Concurrent Cover Artist", extra={})
+    db.add(artist)
+    db.flush()
+    album = Album(
+        artist_id=artist.id,
+        title="Concurrent Cover Album",
+        tidal_id="9201",
+        kind="album",
+        status="wanted",
+        cover=None,
+        extra={},
+    )
+    db.add(album)
+    db.commit()
+    album_id = int(album.id)
+
+    engine = create_engine_from_url(database_url)
+    try:
+        factory = make_session_factory(engine)
+        with factory() as other:
+            row = other.get(Album, album_id)
+            assert row is not None
+            row.cover = "https://winner.test/cover.jpg"
+            other.commit()
+    finally:
+        engine.dispose()
+
+    assert (
+        monitor.fill_album_cover_if_empty(
+            db, album_id, "https://loser.test/cover.jpg"
+        )
+        is False
+    )
+    db.commit()
+    db.expire_all()
+    stored = db.get(Album, album_id)
+    assert stored is not None
+    assert stored.cover == "https://winner.test/cover.jpg"

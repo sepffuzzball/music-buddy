@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
@@ -15,6 +17,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from musicbuddy.api import access
 from musicbuddy.api.auth import verify_mutation
 from musicbuddy.core import approvals, quota
+from musicbuddy.core.artwork import album_cover_url, load_local_art
 from musicbuddy.core.security import utcnow
 from musicbuddy.db.models import User
 from musicbuddy.db.music import REVIEW_THRESHOLD, Album, Artist, Job, JobRun, Track
@@ -274,7 +277,7 @@ def get_library(
             artist=artist_name,
             artist_id=album.artist_id,
             tidal_id=_id_text(album.tidal_id),
-            cover=album.cover,
+            cover=album_cover_url(album),
             date=_date_text(album.release_date),
             kind=album.kind,
             status=album.status,
@@ -336,6 +339,48 @@ def get_library(
         review_total=review_total,
         total=total,
     )
+
+
+@router.get("/api/library/albums/{album_id}/cover")
+def get_album_cover(
+    album_id: int,
+    request: Request,
+    db: Session = Depends(access.database),
+    _current: User = Depends(access.user),
+) -> Response:
+    album = db.get(Album, album_id)
+    if album is None:
+        raise HTTPException(status_code=404, detail="Album not found")
+    extra = album.extra if isinstance(album.extra, dict) else {}
+    local_art = extra.get("local_art")
+    if not isinstance(local_art, dict) or not local_art:
+        raise HTTPException(status_code=404, detail="Cover not found")
+    library_root = Path(request.app.state.settings.library_path)
+    loaded = load_local_art(library_root, album, local_art)
+    if loaded is None:
+        raise HTTPException(status_code=404, detail="Cover not found")
+    data, content_type = loaded
+    etag = f'"{hashlib.sha1(data).hexdigest()}"'
+    headers = {
+        "Cache-Control": "private, max-age=86400",
+        "ETag": etag,
+        "X-Content-Type-Options": "nosniff",
+    }
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=data, media_type=content_type, headers=headers)
+
+
+def _etag_matches(header: str | None, etag: str) -> bool:
+    if not header:
+        return False
+    for raw in header.split(","):
+        candidate = raw.strip()
+        if candidate == "*":
+            return True
+        if candidate.removeprefix("W/") == etag:
+            return True
+    return False
 
 
 @router.post(

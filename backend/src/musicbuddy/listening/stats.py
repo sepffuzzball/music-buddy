@@ -5,15 +5,18 @@ from __future__ import annotations
 import heapq
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import SmallInteger, case, cast, extract, func, literal_column, select, text
 from sqlalchemy.orm import Session, aliased
 
+from musicbuddy.core.fetch import ARTWORK_HOSTS
 from musicbuddy.core.security import utcnow
 from musicbuddy.db.listening import Listen, NowPlaying
 from musicbuddy.db.models import User
 from musicbuddy.db.music import Album, Artist
+from musicbuddy.providers.plex import plex_image_path
 
 RANGES = ("week", "month", "year", "all")
 RANGE_DAYS = {"week": 7, "month": 30, "year": 365}
@@ -462,11 +465,49 @@ def recent_listens(
     return items
 
 
+def _artwork_host_allowed(host: str) -> bool:
+    normalized = host.lower().rstrip(".")
+    for allowed in ARTWORK_HOSTS:
+        candidate = str(allowed).strip().lower().rstrip(".")
+        if candidate and (
+            normalized == candidate or normalized.endswith("." + candidate)
+        ):
+            return True
+    return False
+
+
+def _now_playing_cover(row: NowPlaying, plex_url: str) -> str | None:
+    raw = row.cover
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    if plex_image_path(raw, plex_url) is not None:
+        return f"/api/now-playing/{row.id}/cover"
+    value = raw.strip()
+    if "?" in value:
+        return None
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    if parts.scheme.lower() != "https" or not parts.netloc:
+        return None
+    if (
+        parts.username is not None
+        or parts.password is not None
+        or "@" in parts.netloc
+    ):
+        return None
+    if not _artwork_host_allowed(parts.hostname or ""):
+        return None
+    return value
+
+
 def now_playing_items(
     db: Session,
     *,
     now: datetime | None = None,
     max_age: timedelta = NOW_PLAYING_MAX_AGE,
+    plex_url: str = "",
 ) -> list[dict[str, Any]]:
     current = _as_utc(now if now is not None else utcnow())
     cutoff = current - max_age
@@ -489,7 +530,7 @@ def now_playing_items(
                 "artist": str(row.artist),
                 "track": str(row.track),
                 "release": row.release,
-                "cover": row.cover,
+                "cover": _now_playing_cover(row, plex_url),
                 "state": str(row.state),
                 "position_ms": int(row.position_ms or 0),
                 "duration_ms": row.duration_ms,

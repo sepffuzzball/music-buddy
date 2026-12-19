@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import math
 import os
+import posixpath
 import shutil
+import stat
 import tempfile
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,15 +18,18 @@ from sqlalchemy import exists, func, select, update
 from sqlalchemy.orm import Session
 
 from musicbuddy.core import settings_store
-from musicbuddy.core.album_lock import album_lock_for
+from musicbuddy.core.album_lock import album_lock_for, normalize_album_dir
+from musicbuddy.core.artwork import detect_local_art
 from musicbuddy.core.config import Settings
 from musicbuddy.core.fetch import ARTWORK_HOSTS, fetch_bytes
+from musicbuddy.core.fsutil import fsync_directory
 from musicbuddy.core.limiter import ProviderBlocked
 from musicbuddy.core.security import utcnow
 from musicbuddy.db.music import Album, Artist, Job, ReviewItem, Track
 from musicbuddy.jobs import control
 from musicbuddy.jobs.library import ParsedTrackFile, _read_track
-from musicbuddy.pipeline.audio import patch_flac_tags
+from musicbuddy.pipeline import audio as pipeline_audio
+from musicbuddy.pipeline.audio import _set_fd_mode, patch_flac_tags
 from musicbuddy.providers.musicbrainz import MusicBrainzProvider
 from musicbuddy.providers.musicbrainz import provider_for as musicbrainz_provider_for
 from musicbuddy.providers.tidal import (
@@ -504,12 +509,108 @@ def _album_has_cover_file(states: list[_TrackState], root: Path) -> bool:
     return False
 
 
+def _album_context(
+    states: list[_TrackState], root: Path
+) -> tuple[Path | None, list[Path], dict[Path, list[Path]]]:
+    root_resolved = root.resolve()
+    audio_files: list[Path] = []
+    audio_by_dir: dict[Path, list[Path]] = {}
+    directories: list[str] = []
+    for state in states:
+        relative: Path | None = None
+        audio: Path | None = None
+        audio_dir: Path | None = None
+        if state.path is not None:
+            try:
+                resolved = state.path.resolve()
+            except OSError:
+                resolved = None
+            if resolved is not None and resolved.is_relative_to(root_resolved):
+                relative = resolved.relative_to(root_resolved)
+                if state.path.is_file():
+                    audio = state.path
+                    audio_dir = resolved.parent
+        if relative is None and state.relative is not None:
+            candidate = root_resolved / state.relative
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                resolved = None
+            if resolved is not None and resolved.is_relative_to(root_resolved):
+                relative = resolved.relative_to(root_resolved)
+                if resolved.is_file():
+                    audio = resolved
+                    audio_dir = resolved.parent
+        if relative is not None:
+            directories.append(
+                normalize_album_dir(posixpath.dirname(relative.as_posix()))
+            )
+            if audio is not None:
+                audio_files.append(audio)
+                if audio_dir is not None:
+                    audio_by_dir.setdefault(audio_dir, []).append(audio)
+    unique = sorted(set(directories))
+    if not unique:
+        album_dir_relative = ""
+    elif len(unique) == 1:
+        album_dir_relative = unique[0]
+    else:
+        album_dir_relative = normalize_album_dir(posixpath.commonpath(unique))
+    try:
+        album_dir = (
+            (root_resolved / album_dir_relative).resolve()
+            if album_dir_relative
+            else root_resolved
+        )
+    except OSError:
+        return None, audio_files, audio_by_dir
+    if not album_dir.is_relative_to(root_resolved):
+        return None, audio_files, audio_by_dir
+    return album_dir, audio_files, audio_by_dir
+
+
 def _needs_artwork(album: Album, states: list[_TrackState], root: Path) -> bool:
-    if album.cover is None or not str(album.cover).strip():
-        return True
-    if _album_has_cover_file(states, root):
-        return False
-    return not any(_embedded_cover(state.path) is not None for state in states)
+    root_resolved = root.resolve()
+    album_dir, audio_files, audio_by_dir = _album_context(states, root_resolved)
+    local_art: dict[str, Any] | None = None
+    if album_dir is not None and album_dir.is_relative_to(root_resolved):
+        if album_dir.is_dir():
+            local_art = detect_local_art(
+                album_dir,
+                audio_files,
+                library_root=root_resolved,
+            )
+        if local_art is None:
+            for directory in sorted(audio_by_dir):
+                if directory == album_dir or not directory.is_relative_to(album_dir):
+                    continue
+                if not directory.is_dir():
+                    continue
+                found = detect_local_art(
+                    directory,
+                    audio_by_dir[directory],
+                    library_root=root_resolved,
+                )
+                if found is None:
+                    continue
+                if found.get("source") == "file":
+                    try:
+                        relative_dir = directory.relative_to(album_dir).as_posix()
+                    except ValueError:
+                        continue
+                    name = found.get("name")
+                    if isinstance(name, str) and relative_dir:
+                        found = {**found, "name": f"{relative_dir}/{name}"}
+                local_art = found
+                break
+    extra = dict(album.extra or {})
+    if extra.get("local_art") != local_art:
+        if local_art is None:
+            extra.pop("local_art", None)
+        else:
+            extra["local_art"] = local_art
+        album.extra = extra
+    return local_art is None
 
 
 def _artwork_candidates(
@@ -547,16 +648,8 @@ def _artwork_proposal(candidates: list[tuple[str, str]]) -> dict[str, Any]:
 
 
 def _album_directory(states: list[_TrackState], root: Path) -> Path | None:
-    for state in states:
-        if state.path is not None:
-            parent = state.path.parent
-            if _contains(root, parent):
-                return parent
-        elif state.relative is not None:
-            candidate = (root / state.relative).parent
-            if _contains(root, candidate):
-                return candidate.resolve()
-    return None
+    album_dir, _audio_files, _audio_by_dir = _album_context(states, root.resolve())
+    return album_dir
 
 
 def _fetch_artwork(
@@ -579,16 +672,86 @@ def _fetch_artwork(
         return None
 
 
-def _write_cover_file(album_dir: Path, cover: bytes) -> None:
+_LINK_FALLBACK_ERRNOS = frozenset(
+    {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV}
+)
+_RENAME_UNSUPPORTED_ERRNOS = frozenset(
+    {
+        errno.ENOSYS,
+        errno.EINVAL,
+        errno.EPERM,
+        errno.ENOTSUP,
+        errno.EOPNOTSUPP,
+        errno.EXDEV,
+    }
+)
+COVER_NOT_WRITTEN_TEMPLATE = (
+    "album {album_id}: cover not written; the filesystem can't create files "
+    "without risking overwrites"
+)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError(errno.EIO, "short write")
+        view = view[written:]
+
+
+def _create_cover_temp(album_dir: Path, name: str, cover: bytes) -> Path:
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{name}.", suffix=".tmp", dir=str(album_dir)
+    )
+    temp = Path(temp_name)
+    try:
+        _set_fd_mode(fd, 0o644, temp)
+        _write_all(fd, cover)
+        os.fsync(fd)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        temp.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+    return temp
+
+
+def _publish_cover_noreplace(temp: Path, destination: Path) -> bool:
+    try:
+        pipeline_audio.rename_noreplace_strict(temp, destination)
+    except OSError as exc:
+        if exc.errno == errno.EEXIST:
+            return True
+        if exc.errno in _RENAME_UNSUPPORTED_ERRNOS:
+            return False
+        raise
+    return True
+
+
+def _write_cover_file(album_dir: Path, cover: bytes) -> bool:
     album_dir.mkdir(parents=True, exist_ok=True)
     name = _cover_mime_name(cover)
-    temp = album_dir / f".{name}.{uuid.uuid4().hex}.tmp"
+    destination = album_dir / name
+    temp = _create_cover_temp(album_dir, name, cover)
+    published = True
     try:
-        temp.write_bytes(cover)
-        os.replace(temp, album_dir / name)
+        try:
+            os.link(temp, destination)
+        except OSError as exc:
+            if exc.errno == errno.EEXIST:
+                pass
+            elif exc.errno in _LINK_FALLBACK_ERRNOS:
+                published = _publish_cover_noreplace(temp, destination)
+            else:
+                raise
     finally:
-        if temp.exists():
-            temp.unlink()
+        temp.unlink(missing_ok=True)
+        fsync_directory(album_dir)
+    return published
 
 
 def _rewrite_track(
@@ -598,18 +761,22 @@ def _rewrite_track(
 ) -> None:
     if path.suffix.lower() != ".flac" or not path.is_file():
         return
+    original_mode = stat.S_IMODE(path.stat().st_mode)
     fd, temp_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".flac.tmp", dir=str(path.parent)
     )
-    os.close(fd)
     temp = Path(temp_name)
     try:
-        shutil.copy2(path, temp)
+        shutil.copyfile(path, temp)
         patch_flac_tags(temp, set_tags, picture=picture)
-        with temp.open("rb") as handle:
-            os.fsync(handle.fileno())
+        _set_fd_mode(fd, original_mode, temp)
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
         os.replace(temp, path)
     finally:
+        if fd >= 0:
+            os.close(fd)
         if temp.exists():
             temp.unlink()
 
@@ -878,6 +1045,8 @@ def _apply_verification(
     states: list[_TrackState],
     prepared: _PreparedAlbum,
     root: Path,
+    *,
+    job: Job | None = None,
 ) -> None:
     autofix = set(app.metadata.autofix)
     fixes: dict[int, dict[str, Any]] = {}
@@ -1081,8 +1250,9 @@ def _apply_verification(
                     source="tidal",
                 )
 
+    needs_artwork = _needs_artwork(album, states, root)
     cover_bytes: bytes | None = None
-    if prepared.artwork_candidates and _needs_artwork(album, states, root):
+    if prepared.artwork_candidates and needs_artwork:
         source, _url = prepared.artwork_candidates[0]
         proposal = _artwork_proposal(prepared.artwork_candidates)
         if "artwork" in autofix:
@@ -1091,11 +1261,35 @@ def _apply_verification(
                 and prepared.artwork_source is not None
                 and prepared.artwork_url is not None
             ):
-                cover_bytes = prepared.artwork_bytes
-                album.cover = prepared.artwork_url
-                album_extra = dict(album.extra or {})
-                album_extra["artwork_source"] = prepared.artwork_source
-                album.extra = album_extra
+                installed = True
+                album_dir = _album_directory(states, root)
+                if album_dir is not None and album_dir.is_relative_to(root):
+                    installed = (
+                        _write_cover_file(album_dir, prepared.artwork_bytes)
+                        is not False
+                    )
+                if installed:
+                    cover_bytes = prepared.artwork_bytes
+                    album.cover = prepared.artwork_url
+                    album_extra = dict(album.extra or {})
+                    album_extra["artwork_source"] = prepared.artwork_source
+                    album.extra = album_extra
+                    _needs_artwork(album, states, root)
+                else:
+                    if job is not None:
+                        _record_warning(
+                            job,
+                            COVER_NOT_WRITTEN_TEMPLATE.format(
+                                album_id=int(album.id or 0)
+                            ),
+                        )
+                    add_review(
+                        track_id=None,
+                        field="artwork",
+                        current={"cover": album.cover},
+                        proposed=proposal,
+                        source=source,
+                    )
             else:
                 add_review(
                     track_id=None,
@@ -1112,11 +1306,6 @@ def _apply_verification(
                 proposed=proposal,
                 source=source,
             )
-
-    if cover_bytes is not None:
-        album_dir = _album_directory(states, root)
-        if album_dir is not None and album_dir.is_relative_to(root):
-            _write_cover_file(album_dir, cover_bytes)
 
     _apply_track_fixes(
         states,
@@ -1214,6 +1403,7 @@ def _verify_album(
         states,
         prepared,
         root,
+        job=job,
     )
 
 
@@ -1544,13 +1734,18 @@ def apply_drift(
                     break
             if cover_bytes is None or chosen_source is None or chosen_url is None:
                 raise ArtworkFetchError(ARTWORK_FETCH_FAILED_DETAIL)
+            album_dir = _album_directory(states, root)
+            installed = True
+            if album_dir is not None and album_dir.is_relative_to(root):
+                installed = _write_cover_file(album_dir, cover_bytes) is not False
+            if not installed:
+                return item
             album.cover = chosen_url
             album_extra = dict(album.extra or {})
             album_extra["artwork_source"] = chosen_source
             album.extra = album_extra
-            album_dir = _album_directory(states, root)
             if album_dir is not None and album_dir.is_relative_to(root):
-                _write_cover_file(album_dir, cover_bytes)
+                _needs_artwork(album, states, root)
             _apply_track_fixes(
                 states,
                 album,

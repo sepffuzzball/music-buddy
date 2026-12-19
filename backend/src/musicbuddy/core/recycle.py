@@ -17,6 +17,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from musicbuddy.core.fsutil import fsync_directory_fd
+
 logger = logging.getLogger(__name__)
 
 RECYCLE_DIR_NAME = ".recycle"
@@ -33,6 +35,10 @@ _FALLBACK_LINK_ERRNOS = {
     errno.ENOTSUP,
     errno.EMLINK,
 }
+_CHMOD_TOLERATED_ERRNOS = frozenset(
+    {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP}
+)
+_MAX_RECYCLE_NAME_BYTES = 200
 
 
 class RecycleConflict(RuntimeError):
@@ -41,6 +47,29 @@ class RecycleConflict(RuntimeError):
 
 def _absolute(path: Path) -> Path:
     return Path(os.path.abspath(os.fspath(path)))
+
+
+def _recycle_name(stamp: str, token: str, name: str) -> str:
+    prefix = f"{stamp}-{token}-"
+    full = f"{prefix}{name}"
+    if len(os.fsencode(full)) <= _MAX_RECYCLE_NAME_BYTES:
+        return full
+    digest = hashlib.sha256(os.fsencode(name)).hexdigest()[:8]
+    suffix = f"-{digest}"
+    budget = (
+        _MAX_RECYCLE_NAME_BYTES
+        - len(os.fsencode(prefix))
+        - len(os.fsencode(suffix))
+    )
+    kept: list[str] = []
+    used = 0
+    for character in name:
+        size = len(os.fsencode(character))
+        if used + size > budget:
+            break
+        kept.append(character)
+        used += size
+    return f"{prefix}{''.join(kept)}{suffix}"
 
 
 def _utc(moment: datetime | None) -> datetime:
@@ -142,7 +171,7 @@ def _write_manifest(
         finally:
             os.close(fd)
         os.rename(temp_name, manifest_name, src_dir_fd=recycle_fd, dst_dir_fd=recycle_fd)
-        os.fsync(recycle_fd)
+        fsync_directory_fd(recycle_fd)
     except BaseException:
         try:
             os.unlink(temp_name, dir_fd=recycle_fd)
@@ -261,16 +290,16 @@ def _rollback_move(
         # reconcile mark the moving manifest done. Never clobber the source.
         return
     try:
-        os.fsync(parent_fd)
+        fsync_directory_fd(parent_fd)
     except OSError:
         pass
     try:
-        os.fsync(recycle_fd)
+        fsync_directory_fd(recycle_fd)
     except OSError:
         pass
     try:
         os.unlink(manifest_name, dir_fd=recycle_fd)
-        os.fsync(recycle_fd)
+        fsync_directory_fd(recycle_fd)
     except OSError:
         pass
 
@@ -315,7 +344,7 @@ def move(
 
             dest_name = ""
             for _ in range(100):
-                candidate = f"{stamp}-{uuid.uuid4().hex[:8]}-{name}"
+                candidate = _recycle_name(stamp, uuid.uuid4().hex[:8], name)
                 if not _exists(candidate, recycle_fd) and not _exists(
                     candidate + MANIFEST_SUFFIX, recycle_fd
                 ):
@@ -335,8 +364,8 @@ def move(
             }
             _write_manifest(recycle_fd, manifest_name, manifest)
             _rename_data(parent_fd, name, recycle_fd, dest_name)
-            os.fsync(parent_fd)
-            os.fsync(recycle_fd)
+            fsync_directory_fd(parent_fd)
+            fsync_directory_fd(recycle_fd)
 
             done = dict(manifest)
             done["state"] = _STATE_DONE
@@ -371,14 +400,12 @@ def _fsync_file(path: Path) -> None:
 
 
 def _fsync_recycle_dir(recycle_fd: int) -> None:
-    try:
-        os.fsync(recycle_fd)
-    except OSError as exc:
-        if exc.errno != errno.EINVAL:
-            raise
+    fsync_directory_fd(recycle_fd)
 
 
-def _copy_into_recycle(source: Path, recycle_fd: int, dest_name: str) -> None:
+def _copy_into_recycle(
+    source: Path, recycle_fd: int, dest_name: str, recycle_dir: Path
+) -> None:
     temp_name = f".{dest_name}.{uuid.uuid4().hex}.tmp"
     source_fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
@@ -390,7 +417,15 @@ def _copy_into_recycle(source: Path, recycle_fd: int, dest_name: str) -> None:
         )
         try:
             info = os.fstat(source_fd)
-            os.fchmod(dest_fd, stat.S_IMODE(info.st_mode))
+            try:
+                os.fchmod(dest_fd, stat.S_IMODE(info.st_mode))
+            except OSError as exc:
+                if exc.errno not in _CHMOD_TOLERATED_ERRNOS:
+                    raise
+                logger.warning(
+                    "could not set permissions on %s; the filesystem manages them",
+                    recycle_dir / dest_name,
+                )
             while True:
                 chunk = os.read(source_fd, 1024 * 1024)
                 if not chunk:
@@ -469,7 +504,7 @@ def preserve_copy(
 
             dest_name = ""
             for _ in range(100):
-                candidate = f"{stamp}-{uuid.uuid4().hex[:8]}-{name}"
+                candidate = _recycle_name(stamp, uuid.uuid4().hex[:8], name)
                 if not _exists(candidate, recycle_fd) and not _exists(
                     candidate + MANIFEST_SUFFIX, recycle_fd
                 ):
@@ -501,8 +536,10 @@ def preserve_copy(
                 except OSError as exc:
                     if exc.errno not in _FALLBACK_LINK_ERRNOS:
                         raise
-                    _copy_into_recycle(source, recycle_fd, dest_name)
-                os.fsync(recycle_fd)
+                    _copy_into_recycle(
+                        source, recycle_fd, dest_name, root / RECYCLE_DIR_NAME
+                    )
+                fsync_directory_fd(recycle_fd)
                 done = dict(manifest)
                 done["state"] = _STATE_DONE
                 _mark_done(recycle_fd, manifest_name, done)
@@ -510,7 +547,7 @@ def preserve_copy(
                 if not _exists(dest_name, recycle_fd):
                     try:
                         os.unlink(manifest_name, dir_fd=recycle_fd)
-                        os.fsync(recycle_fd)
+                        fsync_directory_fd(recycle_fd)
                     except OSError:
                         pass
                 raise
@@ -576,7 +613,7 @@ def _reconcile_locked(root_fd: int, recycle_fd: int) -> int:
             if _original_exists(root_fd, original.strip()):
                 try:
                     os.unlink(entry, dir_fd=recycle_fd)
-                    os.fsync(recycle_fd)
+                    fsync_directory_fd(recycle_fd)
                 except OSError as exc:
                     logger.warning("Failed to remove recycle intent %s: %s", entry, exc)
                     continue

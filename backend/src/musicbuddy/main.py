@@ -36,7 +36,13 @@ from musicbuddy.db.session import (
     run_migrations,
     seed_bootstrap_admin,
 )
-from musicbuddy.providers.plex import FakePlexProvider, PlexProvider
+from musicbuddy.providers.plex import (
+    FakePlexImageProvider,
+    FakePlexProvider,
+    PlexImageProvider,
+    PlexProvider,
+    image_provider_for,
+)
 
 
 def _static_root(settings: Settings) -> Path:
@@ -75,6 +81,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     plex_provider: PlexProvider | None = None,
+    plex_image_provider: PlexImageProvider | None = None,
 ) -> FastAPI:
     settings = settings or load_settings()
     started_at = time.time()
@@ -84,6 +91,9 @@ def create_app(
         session_factory = None
         demo_state: DemoState | None = DemoState()
         provider: PlexProvider = plex_provider or FakePlexProvider()
+        image_provider: PlexImageProvider | None = (
+            plex_image_provider or FakePlexImageProvider()
+        )
     else:
         engine = create_engine_from_url(settings.database_url)
         session_factory = make_session_factory(engine)
@@ -91,6 +101,7 @@ def create_app(
         seed_bootstrap_admin(session_factory, settings)
         demo_state = None
         provider = plex_provider or _default_provider()
+        image_provider = plex_image_provider or image_provider_for(settings)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -113,6 +124,7 @@ def create_app(
     app.state.session_factory = session_factory
     app.state.demo_state = demo_state
     app.state.plex_provider = provider
+    app.state.plex_image_provider = image_provider
     app.state.started_at = started_at
     app.state.static_root = _static_root(settings)
 

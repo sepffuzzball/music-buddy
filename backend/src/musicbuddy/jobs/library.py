@@ -8,9 +8,11 @@ import importlib
 import json
 import logging
 import os
+import posixpath
 import random
 import re
 import shutil
+import stat
 import time
 import uuid
 from collections.abc import Callable, Iterable
@@ -30,9 +32,11 @@ from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import Session
 
 from musicbuddy.core import limiter, quota, recycle, settings_store
-from musicbuddy.core.album_lock import album_lock
+from musicbuddy.core.album_lock import album_lock, normalize_album_dir
+from musicbuddy.core.artwork import detect_local_art, order_sidecar_names
 from musicbuddy.core.config import Settings
 from musicbuddy.core.fetch import ARTWORK_HOSTS, fetch_bytes
+from musicbuddy.core.fsutil import fsync_directory
 from musicbuddy.core.limiter import ProviderBlocked
 from musicbuddy.core.quota import QuotaExceeded
 from musicbuddy.core.security import utcnow
@@ -52,10 +56,14 @@ from musicbuddy.jobs.control import (
     checkpoint,
     shutdown_requested,
 )
+from musicbuddy.jobs.monitor import fill_album_cover_if_empty
 from musicbuddy.library.quality_rules import needs_upgrade
 from musicbuddy.pipeline.audio import (
+    ReplaceRecoveryConflict,
+    copy_tree_data,
     process_track,
     publish_album,
+    recover_replace,
     replace_album,
     verify_flac,
 )
@@ -805,15 +813,31 @@ def _read_track(path: Path, relative: Path) -> ParsedTrackFile | None:
     )
 
 
-def _iter_audio_files(root: Path) -> list[tuple[Path, Path]]:
+def _iter_audio_files(
+    root: Path, sidecar_index: dict[str, list[str]] | None = None
+) -> list[tuple[Path, Path]]:
     root_resolved = root.resolve()
     found: list[tuple[Path, Path]] = []
 
     def walk(directory: Path) -> None:
         try:
-            entries = sorted(directory.iterdir(), key=lambda entry: entry.name)
+            with os.scandir(directory) as scan:
+                entries = sorted(
+                    (Path(entry.path) for entry in scan),
+                    key=lambda entry: entry.name,
+                )
         except OSError:
             return
+        if sidecar_index is not None:
+            try:
+                relative_dir = directory.relative_to(root_resolved).as_posix()
+            except ValueError:
+                relative_dir = ""
+            if relative_dir == ".":
+                relative_dir = ""
+            sidecar_index[relative_dir] = order_sidecar_names(
+                entry.name for entry in entries
+            )
         for entry in entries:
             if entry.name.startswith("."):
                 continue
@@ -928,13 +952,59 @@ def _upsert_import_track(
     return track
 
 
+def _album_root_key(directories: set[str]) -> str:
+    unique = sorted(directories)
+    if not unique:
+        return ""
+    if len(unique) == 1:
+        return unique[0]
+    return normalize_album_dir(posixpath.commonpath(unique))
+
+
+def _update_import_artwork(
+    album_objects: dict[int, Album],
+    album_dirs: dict[int, set[str]],
+    album_audio: dict[int, list[Path]],
+    sidecar_index: dict[str, list[str]],
+    root_resolved: Path,
+) -> None:
+    roots_by_album = {
+        album_id: _album_root_key(dirs) for album_id, dirs in album_dirs.items()
+    }
+    albums_by_dir: dict[str, set[int]] = {}
+    for album_id, root_key in roots_by_album.items():
+        albums_by_dir.setdefault(root_key, set()).add(album_id)
+    for album_id, album in album_objects.items():
+        root_key = roots_by_album.get(album_id, "")
+        album_dir = (
+            (root_resolved / root_key).resolve() if root_key else root_resolved
+        )
+        detected: dict[str, Any] | None = None
+        if album_dir.is_relative_to(root_resolved) and album_dir.is_dir():
+            detected = detect_local_art(
+                album_dir,
+                album_audio.get(album_id, []),
+                library_root=root_resolved,
+                sidecar_names=sidecar_index.get(root_key, []),
+                allow_sidecar=len(albums_by_dir.get(root_key, set())) <= 1,
+            )
+        extra = dict(album.extra or {})
+        if detected is None:
+            extra.pop("local_art", None)
+        else:
+            extra["local_art"] = detected
+        album.extra = extra
+
+
 def _handle_import(db: Session, job: Job, settings: Settings) -> None:
     if _refresh_paused(db, job):
         return
     root = Path(settings.library_path)
     if not root.is_dir():
         raise LibraryJobError(f"Library path does not exist or is not a directory: {root}")
-    audio_files = _iter_audio_files(root)
+    root_resolved = root.resolve()
+    sidecar_index: dict[str, list[str]] = {}
+    audio_files = _iter_audio_files(root, sidecar_index)
     total = len(audio_files)
     if total == 0:
         job.progress = 100
@@ -944,6 +1014,9 @@ def _handle_import(db: Session, job: Job, settings: Settings) -> None:
     provider = musicbrainz_provider_for(db, settings)
     artist_cache: dict[str, Artist] = {}
     album_cache: dict[tuple[int, str], Album] = {}
+    album_objects: dict[int, Album] = {}
+    album_dirs: dict[int, set[str]] = {}
+    album_audio: dict[int, list[Path]] = {}
     try:
         for index, (path, relative) in enumerate(audio_files, start=1):
             parsed = _read_track(path, relative)
@@ -1006,13 +1079,23 @@ def _handle_import(db: Session, job: Job, settings: Settings) -> None:
                 if not album_extra.get("quality"):
                     album_extra["quality"] = _quality_label(parsed.quality)
                 album.extra = album_extra
+                album_identifier = int(album.id or 0)
+                album_objects[album_identifier] = album
+                album_dirs.setdefault(album_identifier, set()).add(
+                    normalize_album_dir(relative.parent.as_posix())
+                )
+                album_audio.setdefault(album_identifier, []).append(path)
 
                 _upsert_import_track(db, parsed, artist, album, provider)
 
             job.progress = int(index * 100 / total)
             db.commit()
             if _refresh_paused(db, job):
+                db.commit()
                 return
+        _update_import_artwork(
+            album_objects, album_dirs, album_audio, sidecar_index, root_resolved
+        )
         job.progress = 100
         db.commit()
     finally:
@@ -1420,6 +1503,23 @@ def _recycle_intent_path(root: Path, op_id: str) -> Path:
     return root / recycle.RECYCLE_DIR_NAME / f"upgrade-intent-{digest}.json"
 
 
+_CHMOD_TOLERATED_ERRNOS = frozenset(
+    {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP}
+)
+
+
+def _set_installed_mode(fd: int, mode: int, path: Path) -> None:
+    try:
+        os.fchmod(fd, mode)
+    except OSError as exc:
+        if exc.errno not in _CHMOD_TOLERATED_ERRNOS:
+            raise
+        logger.warning(
+            "could not set permissions on %s; the filesystem manages them",
+            path,
+        )
+
+
 def _fsync_file(path: Path) -> None:
     fd = os.open(path, os.O_RDONLY)
     try:
@@ -1429,15 +1529,7 @@ def _fsync_file(path: Path) -> None:
 
 
 def _fsync_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        try:
-            os.fsync(fd)
-        except OSError as exc:
-            if exc.errno != errno.EINVAL:
-                raise
-    finally:
-        os.close(fd)
+    fsync_directory(path)
 
 
 def _write_recycle_manifest(path: Path, payload: dict[str, Any]) -> None:
@@ -2123,7 +2215,16 @@ def _install_upgrade_file(
         f".{destination.name}.upgrade-{digest}.tmp"
     )
     try:
-        shutil.copy2(staged_path, temp_path)
+        try:
+            temp_mode = stat.S_IMODE(os.stat(destination).st_mode)
+        except FileNotFoundError:
+            temp_mode = 0o644
+        shutil.copyfile(staged_path, temp_path)
+        fd = os.open(temp_path, os.O_RDONLY)
+        try:
+            _set_installed_mode(fd, temp_mode, temp_path)
+        finally:
+            os.close(fd)
         _fsync_file(temp_path)
         _fsync_directory(temp_path.parent)
         new_sha256 = _file_sha256(temp_path)
@@ -2242,7 +2343,7 @@ def _recycle_rejected_staging(
         }
 
     try:
-        shutil.copytree(staged_album, candidate, symlinks=False, ignore=ignore)
+        copy_tree_data(staged_album, candidate, ignore=ignore)
         if skip_abs is not None and not any(
             path.is_file() for path in candidate.rglob("*")
         ):
@@ -2421,6 +2522,32 @@ def _store_downloaded_album(
             album_extra["quality"] = quality.strip()
         elif not album_extra.get("quality"):
             album_extra["quality"] = "unknown"
+        if plans:
+            first_plan = plans[0]
+            relative_parts = first_plan.relative_path.parts
+            parents = first_plan.destination.parents
+            root_index = len(relative_parts) - 1
+            if 0 <= root_index < len(parents):
+                library_root = parents[root_index].resolve()
+                album_dir_key = normalize_album_dir(
+                    first_plan.relative_path.parent.as_posix()
+                )
+                album_dir = (
+                    (library_root / album_dir_key).resolve()
+                    if album_dir_key
+                    else library_root
+                )
+                detected: dict[str, Any] | None = None
+                if album_dir.is_relative_to(library_root):
+                    detected = detect_local_art(
+                        album_dir,
+                        [library_root / plan.relative_path for plan in plans],
+                        library_root=library_root,
+                    )
+                if detected is None:
+                    album_extra.pop("local_art", None)
+                else:
+                    album_extra["local_art"] = detected
         album.extra = album_extra
 
     target_tracks = (
@@ -2604,6 +2731,40 @@ def _handle_download(db: Session, job: Job, settings: Settings) -> None:
                 raise LibraryJobError(
                     f"TIDAL album {album.get('id')!r} ({album.get('title')!r}) is incomplete"
                 )
+            raw_cover = album.get("cover")
+            if isinstance(raw_cover, str) and raw_cover.strip():
+                cover_text = raw_cover.strip()
+                candidate_ids = list(
+                    dict.fromkeys(
+                        candidate
+                        for candidate in (
+                            tidal_id,
+                            str(album.get("id") or "").strip(),
+                        )
+                        if candidate
+                    )
+                )
+                cover_album: Album | None = None
+                for candidate_id in candidate_ids:
+                    cover_album = db.scalar(
+                        select(Album)
+                        .where(Album.tidal_id == candidate_id)
+                        .order_by(Album.id)
+                        .limit(1)
+                    )
+                    if cover_album is not None:
+                        break
+                if cover_album is not None and not cover_album.cover:
+                    if shutdown_requested():
+                        raise ShutdownRequested()
+                    _revalidate_job_claim(db, job, original_claim_token)
+                    if shutdown_requested():
+                        db.rollback()
+                        raise ShutdownRequested()
+                    fill_album_cover_if_empty(
+                        db, int(cover_album.id), cover_text
+                    )
+                    db.commit()
 
             plans, _album_destination, resolved_destination, cover_url, album_meta = (
                 _build_download_plans(album, provider, root)
@@ -2654,7 +2815,7 @@ def _handle_download(db: Session, job: Job, settings: Settings) -> None:
                             and dest_target.is_file()
                             and _existing_track_matches(dest_target, plan)
                         ):
-                            shutil.copy2(dest_target, staged_target)
+                            shutil.copyfile(dest_target, staged_target)
                         else:
                             source_path = sources_dir / f"{_safe_id(plan.tidal_track_id)}.audio"
                             remaining = quota.remaining_bytes(db, requester)
@@ -2708,7 +2869,7 @@ def _handle_download(db: Session, job: Job, settings: Settings) -> None:
                         existing_cover = destination_album / cover_name
                         staged_cover = staged_album / cover_name
                         if existing_cover.is_file() and not staged_cover.is_file():
-                            shutil.copy2(existing_cover, staged_cover)
+                            shutil.copyfile(existing_cover, staged_cover)
                 if cover_bytes is not None and not any(
                     (staged_album / name).is_file() for name in ("cover.jpg", "cover.png")
                 ):
@@ -2736,6 +2897,15 @@ def _handle_download(db: Session, job: Job, settings: Settings) -> None:
                 album_lock(db, destination_album.as_posix())
                 _revalidate_job_claim(db, job, original_claim_token)
                 installed_tracks: list[_InstalledTrack] | None = None
+                recycle_root = Path(settings.library_path) / ".recycle"
+                replace_op_id = f"job{job.id}"
+                try:
+                    recover_replace(destination_album, replace_op_id, recycle_root)
+                except ReplaceRecoveryConflict as exc:
+                    _record_warning(job, str(exc))
+                    db.commit()
+                    raise LibraryJobError(str(exc)) from exc
+                destination_exists = destination_exists or destination_album.exists()
                 if destination_exists and upgrade:
                     existing_album_row = _find_existing_album_row(
                         db, album_meta, album_relative
@@ -2797,7 +2967,8 @@ def _handle_download(db: Session, job: Job, settings: Settings) -> None:
                     replace_album(
                         staged_album,
                         destination_album,
-                        Path(settings.library_path) / ".recycle",
+                        recycle_root,
+                        op_id=replace_op_id,
                     )
                 else:
                     publish_album(staged_album, destination_album)
