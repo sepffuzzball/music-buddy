@@ -1,0 +1,42 @@
+/* MusicBuddy dark (default): near-black charcoal with a blue cast, mint accent.
+   Every theme is one block of shadcn tokens (UI-01, UI-03). */
+.dark {
+  --background: oklch(0.158 0.011 258);
+  --foreground: oklch(0.97 0.004 258);
+  --card: oklch(0.188 0.012 258);
+  --card-foreground: oklch(0.97 0.004 258);
+  --popover: oklch(0.2 0.013 258);
+  --popover-foreground: oklch(0.97 0.004 258);
+  --primary: oklch(0.86 0.15 165);
+  --primary-foreground: oklch(0.2 0.04 172);
+  --secondary: oklch(0.245 0.013 258);
+  --secondary-foreground: oklch(0.95 0.004 258);
+  --muted: oklch(0.235 0.012 258);
+  --muted-foreground: oklch(0.72 0.014 258);
+  --accent: oklch(0.255 0.014 258);
+  --accent-foreground: oklch(0.97 0.004 258);
+  --destructive: oklch(0.7 0.18 22);
+  --warning: oklch(0.83 0.14 80);
+  --border: oklch(1 0 0 / 8%);
+  --input: oklch(1 0 0 / 13%);
+  --ring: oklch(0.86 0.15 165);
+  --chart-1: oklch(0.86 0.15 165);
+  --chart-2: oklch(0.72 0.13 235);
+  --chart-3: oklch(0.7 0.16 295);
+  --chart-4: oklch(0.82 0.13 80);
+  --chart-5: oklch(0.72 0.17 15);
+  --sidebar: oklch(0.138 0.01 258);
+  --sidebar-foreground: oklch(0.86 0.008 258);
+  --sidebar-primary: oklch(0.86 0.15 165);
+  --sidebar-primary-foreground: oklch(0.2 0.04 172);
+  --sidebar-accent: oklch(0.215 0.012 258);
+  --sidebar-accent-foreground: oklch(0.97 0.004 258);
+  --sidebar-border: oklch(1 0 0 / 7%);
+  --sidebar-ring: oklch(0.86 0.15 165);
+  /* The now-playing hero stays immersive (dark) in every theme. */
+  --hero: oklch(0.15 0.012 262);
+  --hero-foreground: oklch(0.985 0.003 258);
+  --hero-muted: oklch(0.8 0.012 258);
+  --hero-accent: oklch(0.86 0.15 165);
+  color-scheme: dark;
+}

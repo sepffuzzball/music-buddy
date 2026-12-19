@@ -1,0 +1,44 @@
+/* Tokyo Night (Night), from folke/tokyonight.nvim.
+   One block of shadcn tokens (UI-03); dark mode, so dark: utilities
+   apply.
+   AA adjustments (UI-06): muted-foreground uses fg_dark (#a9b1d6): comment
+   and dark5 miss 4.5:1. */
+.theme-tokyo-night {
+  --background: #1a1b26;
+  --foreground: #c0caf5;
+  --card: #16161e;
+  --card-foreground: #c0caf5;
+  --popover: #16161e;
+  --popover-foreground: #c0caf5;
+  --primary: #7aa2f7;
+  --primary-foreground: #1a1b26;
+  --secondary: #292e42;
+  --secondary-foreground: #c0caf5;
+  --muted: #292e42;
+  --muted-foreground: #a9b1d6;
+  --accent: #292e42;
+  --accent-foreground: #c0caf5;
+  --destructive: #f7768e;
+  --warning: #e0af68;
+  --border: #292e42;
+  --input: #3b4261;
+  --ring: #7aa2f7;
+  --chart-1: #7aa2f7;
+  --chart-2: #9ece6a;
+  --chart-3: #bb9af7;
+  --chart-4: #ff9e64;
+  --chart-5: #7dcfff;
+  --sidebar: #16161e;
+  --sidebar-foreground: #a9b1d6;
+  --sidebar-primary: #7aa2f7;
+  --sidebar-primary-foreground: #1a1b26;
+  --sidebar-accent: #292e42;
+  --sidebar-accent-foreground: #c0caf5;
+  --sidebar-border: #292e42;
+  --sidebar-ring: #7aa2f7;
+  --hero: #16161e;
+  --hero-foreground: #c0caf5;
+  --hero-muted: #a9b1d6;
+  --hero-accent: #7aa2f7;
+  color-scheme: dark;
+}

@@ -1,0 +1,40 @@
+.git
+.github
+.gitignore
+.dockerignore
+.env
+.env.*
+*.log
+
+# Python
+**/__pycache__/
+*.py[cod]
+**/.venv/
+**/.venv*/
+.venv/
+.venv*/
+**/.mypy_cache/
+**/.ruff_cache/
+**/.pytest_cache/
+.coverage
+**/.coverage
+htmlcov/
+**/htmlcov/
+
+# Frontend
+**/node_modules/
+frontend/dist/
+frontend/coverage/
+frontend/playwright-report/
+frontend/test-results/
+**/.vite/
+
+# Knowledge graph output
+graphify-out/
+
+# Docs and deployment manifests are not needed in the image
+docs/
+deploy/
+AGENTS.md
+CLAUDE.md
+README.md

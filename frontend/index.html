@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="description" content="MusicBuddy household music dashboard" />
+    <title>MusicBuddy</title>
+    <script>
+      // Apply the locally cached theme before first paint (UI-04). The
+      // presets and their modes must match THEME_PRESETS in src/lib/theme.ts.
+      ;(function () {
+        try {
+          var presets = {
+            "tokyo-night": "dark",
+            "tokyo-night-storm": "dark",
+            "tokyo-night-day": "light",
+            "catppuccin-latte": "light",
+            "catppuccin-frappe": "dark",
+            "catppuccin-macchiato": "dark",
+            "catppuccin-mocha": "dark",
+          }
+          var stored = localStorage.getItem("musicbuddy.theme")
+          var theme =
+            stored === "light" ||
+            stored === "dark" ||
+            stored === "system" ||
+            Object.prototype.hasOwnProperty.call(presets, stored)
+              ? stored
+              : "dark"
+          var mode =
+            presets[theme] ||
+            (theme === "system"
+              ? window.matchMedia("(prefers-color-scheme: dark)").matches
+                ? "dark"
+                : "light"
+              : theme)
+          var root = document.documentElement
+          root.classList.remove("light", "dark")
+          root.classList.add(mode)
+          if (presets[theme]) root.classList.add("theme-" + theme)
+        } catch (e) {}
+      })()
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

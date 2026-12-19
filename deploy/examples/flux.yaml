@@ -1,0 +1,54 @@
+# Flux image automation resources for the fleet repo (K8S-06).
+# Requires Flux 2.7+ for image.toolkit.fluxcd.io/v1.
+# Apply these in the fleet repo, not in this repository. They watch GHCR for new
+# semver tags and rewrite the tag on lines marked:
+#   image: ghcr.io/sepffuzzball/musicbuddy:0.1.0 # {"$imagepolicy": "flux-system:musicbuddy"}
+# Adjust sourceRef, update.path and push.branch to match your fleet repository.
+apiVersion: image.toolkit.fluxcd.io/v1
+kind: ImageRepository
+metadata:
+  name: musicbuddy
+  namespace: flux-system
+spec:
+  image: ghcr.io/sepffuzzball/musicbuddy
+  interval: 5m
+---
+apiVersion: image.toolkit.fluxcd.io/v1
+kind: ImagePolicy
+metadata:
+  name: musicbuddy
+  namespace: flux-system
+spec:
+  imageRepositoryRef:
+    name: musicbuddy
+  filterTags:
+    # Only full X.Y.Z tags are eligible; X.Y and latest are ignored.
+    pattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+  policy:
+    semver:
+      range: ">=0.1.0"
+---
+apiVersion: image.toolkit.fluxcd.io/v1
+kind: ImageUpdateAutomation
+metadata:
+  name: musicbuddy-automation
+  namespace: flux-system
+spec:
+  interval: 5m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  git:
+    checkout:
+      ref:
+        branch: main
+    commit:
+      author:
+        email: fluxcdbot@users.noreply.github.com
+        name: fluxcdbot
+      messageTemplate: 'chore: update MusicBuddy image'
+    push:
+      branch: main
+  update:
+    path: ./clusters/production
+    strategy: Setters

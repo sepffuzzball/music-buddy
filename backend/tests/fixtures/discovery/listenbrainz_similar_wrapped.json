@@ -1,0 +1,16 @@
+{
+  "data": [
+    [
+      {
+        "artist_mbid": "33333333-3333-3333-3333-333333333333",
+        "name": "Wrapped Artist",
+        "similarity": 12
+      },
+      {
+        "artist_mbid": "44444444-4444-4444-4444-444444444444",
+        "name": "Wrapped Other",
+        "similarity": 6
+      }
+    ]
+  ]
+}

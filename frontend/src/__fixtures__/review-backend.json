@@ -1,0 +1,424 @@
+{
+  "counts": {
+    "drift": 8,
+    "duplicate": 3
+  },
+  "drift": {
+    "items": [
+      {
+        "id": 8,
+        "kind": "drift",
+        "status": "open",
+        "album": {
+          "id": 1,
+          "title": "Example Album",
+          "artist": "Example Artist"
+        },
+        "track": null,
+        "field": "artwork",
+        "current": null,
+        "proposed": {
+          "url": "https://resources.tidal.com/cover.jpg"
+        },
+        "source": "tidal",
+        "candidates": [],
+        "recommended_track_id": null,
+        "ambiguous": false,
+        "value_type": "image",
+        "actionable": true,
+        "created_at": "2026-12-19T06:55:40.066169Z"
+      },
+      {
+        "id": 7,
+        "kind": "drift",
+        "status": "open",
+        "album": {
+          "id": 1,
+          "title": "Example Album",
+          "artist": "Example Artist"
+        },
+        "track": null,
+        "field": "explicit",
+        "current": false,
+        "proposed": true,
+        "source": "tidal",
+        "candidates": [],
+        "recommended_track_id": null,
+        "ambiguous": false,
+        "value_type": "bool",
+        "actionable": true,
+        "created_at": "2026-12-19T06:55:40.064678Z"
+      },
+      {
+        "id": 6,
+        "kind": "drift",
+        "status": "open",
+        "album": {
+          "id": 1,
+          "title": "Example Album",
+          "artist": "Example Artist"
+        },
+        "track": null,
+        "field": "availability",
+        "current": {
+          "available": true
+        },
+        "proposed": {
+          "available": false
+        },
+        "source": "tidal",
+        "candidates": [],
+        "recommended_track_id": null,
+        "ambiguous": false,
+        "value_type": "availability",
+        "actionable": false,
+        "created_at": "2026-12-19T06:55:40.063455Z"
+      },
+      {
+        "id": 5,
+        "kind": "drift",
+        "status": "open",
+        "album": {
+          "id": 1,
+          "title": "Example Album",
+          "artist": "Example Artist"
+        },
+        "track": {
+          "id": 3,
+          "title": "Orphan",
+          "disc": 2,
+          "number": 1
+        },
+        "field": "track_mapping",
+        "current": "Orphan",
+        "proposed": "No matching MusicBrainz recording",
+        "source": "musicbrainz",
+        "candidates": [],
+        "recommended_track_id": null,
+        "ambiguous": false,
+        "value_type": "info",
+        "actionable": false,
+        "created_at": "2026-12-19T06:55:40.062421Z"
+      },
+      {
+        "id": 4,
+        "kind": "drift",
+        "status": "open",
+        "album": {
+          "id": 1,
+          "title": "Example Album",
+          "artist": "Example Artist"
+        },
+        "track": {
+          "id": 2,
+          "title": "Second Track",
+          "disc": 1,
+          "number": 3
+        },
+        "field": "track_numbers",
+        "current": {
+          "disc": 1,
+          "number": 3
+        },
+        "proposed": {
+          "disc": 1,
+          "number": 2
+        },
+        "source": "musicbrainz",
+        "candidates": [],
+        "recommended_track_id": null,
+        "ambiguous": false,
+        "value_type": "track_position",
+        "actionable": true,
+        "created_at": "2026-12-19T06:55:40.061353Z"
+      },
+      {
+        "id": 3,
+        "kind": "drift",
+        "status": "open",
+        "album": {
+          "id": 1,
+          "title": "Example Album",
+          "artist": "Example Artist"
+        },
+        "track": {
+          "id": 1,
+          "title": "Opening track",
+          "disc": 1,
+          "number": 1
+        },
+        "field": "title",
+        "current": "Opening track",
+        "proposed": "Opening Track",
+        "source": "musicbrainz",
+        "candidates": [],
+        "recommended_track_id": null,
+        "ambiguous": false,
+        "value_type": "text",
+        "actionable": true,
+        "created_at": "2026-12-19T06:55:40.060308Z"
+      },
+      {
+        "id": 2,
+        "kind": "drift",
+        "status": "open",
+        "album": {
+          "id": 1,
+          "title": "Example Album",
+          "artist": "Example Artist"
+        },
+        "track": {
+          "id": 1,
+          "title": "Opening track",
+          "disc": 1,
+          "number": 1
+        },
+        "field": "ids",
+        "current": {
+          "db": "old-recording-1",
+          "tag": "old-tag-1"
+        },
+        "proposed": {
+          "mbid": "recording-1"
+        },
+        "source": "musicbrainz",
+        "candidates": [],
+        "recommended_track_id": null,
+        "ambiguous": false,
+        "value_type": "ids",
+        "actionable": true,
+        "created_at": "2026-12-19T06:55:40.058689Z"
+      },
+      {
+        "id": 1,
+        "kind": "drift",
+        "status": "open",
+        "album": {
+          "id": 1,
+          "title": "Example Album",
+          "artist": "Example Artist"
+        },
+        "track": null,
+        "field": "track_count",
+        "current": 3,
+        "proposed": 4,
+        "source": "musicbrainz",
+        "candidates": [],
+        "recommended_track_id": null,
+        "ambiguous": false,
+        "value_type": "number",
+        "actionable": false,
+        "created_at": "2026-12-19T06:55:40.056702Z"
+      }
+    ],
+    "next_cursor": null
+  },
+  "duplicate": {
+    "items": [
+      {
+        "id": 11,
+        "kind": "duplicate",
+        "status": "open",
+        "album": null,
+        "track": null,
+        "field": null,
+        "current": null,
+        "proposed": null,
+        "source": null,
+        "candidates": [
+          {
+            "track_id": 9,
+            "album_id": 7,
+            "album_title": "Harbour Lights",
+            "artist": "Example Artist",
+            "disc": 1,
+            "number": 3,
+            "title": "Missing Copy",
+            "path": "Example Artist/Harbour Lights/03 - Missing Copy.flac",
+            "quality": {
+              "codec": "FLAC",
+              "bit_depth": 16,
+              "sample_rate": 44100,
+              "bitrate": null
+            },
+            "exists": false
+          },
+          {
+            "track_id": 10,
+            "album_id": 8,
+            "album_title": "Coastal Sessions",
+            "artist": "Example Artist",
+            "disc": 1,
+            "number": 3,
+            "title": "Missing Copy",
+            "path": "Example Artist/Coastal Sessions/03 - Missing Copy.flac",
+            "quality": {
+              "codec": "FLAC",
+              "bit_depth": 24,
+              "sample_rate": 96000,
+              "bitrate": null
+            },
+            "exists": true
+          }
+        ],
+        "recommended_track_id": 10,
+        "ambiguous": false,
+        "value_type": null,
+        "actionable": null,
+        "created_at": "2026-12-19T06:55:40.139099Z"
+      },
+      {
+        "id": 10,
+        "kind": "duplicate",
+        "status": "open",
+        "album": null,
+        "track": null,
+        "field": null,
+        "current": null,
+        "proposed": null,
+        "source": null,
+        "candidates": [
+          {
+            "track_id": 7,
+            "album_id": 5,
+            "album_title": "Other Album",
+            "artist": "Example Artist",
+            "disc": 1,
+            "number": 2,
+            "title": "Maybe Same",
+            "path": "Example Artist/Other Album/02 - Maybe Same.flac",
+            "quality": {
+              "codec": "FLAC",
+              "bit_depth": 16,
+              "sample_rate": 44100,
+              "bitrate": null
+            },
+            "exists": true
+          },
+          {
+            "track_id": 8,
+            "album_id": 6,
+            "album_title": "Live Sessions",
+            "artist": "Example Artist",
+            "disc": 1,
+            "number": 8,
+            "title": "Maybe Same (Live)",
+            "path": "Example Artist/Live Sessions/08 - Maybe Same (Live).flac",
+            "quality": {
+              "codec": "FLAC",
+              "bit_depth": 24,
+              "sample_rate": 48000,
+              "bitrate": null
+            },
+            "exists": true
+          }
+        ],
+        "recommended_track_id": 8,
+        "ambiguous": true,
+        "value_type": null,
+        "actionable": null,
+        "created_at": "2026-12-19T06:55:40.136336Z"
+      },
+      {
+        "id": 9,
+        "kind": "duplicate",
+        "status": "open",
+        "album": null,
+        "track": null,
+        "field": null,
+        "current": null,
+        "proposed": null,
+        "source": null,
+        "candidates": [
+          {
+            "track_id": 4,
+            "album_id": 2,
+            "album_title": "Example Album (Deluxe)",
+            "artist": "Example Artist",
+            "disc": 1,
+            "number": 1,
+            "title": "Shared Song",
+            "path": "Example Artist/Example Album (Deluxe)/01 - Shared Song.flac",
+            "quality": {
+              "codec": "FLAC",
+              "bit_depth": 16,
+              "sample_rate": 44100,
+              "bitrate": null
+            },
+            "exists": true
+          },
+          {
+            "track_id": 5,
+            "album_id": 3,
+            "album_title": "Example Album (Remaster)",
+            "artist": "Example Artist",
+            "disc": 1,
+            "number": 1,
+            "title": "Shared Song",
+            "path": "Example Artist/Example Album (Remaster)/01 - Shared Song.flac",
+            "quality": {
+              "codec": "FLAC",
+              "bit_depth": 24,
+              "sample_rate": 96000,
+              "bitrate": null
+            },
+            "exists": true
+          },
+          {
+            "track_id": 6,
+            "album_id": 4,
+            "album_title": "Shared Song (Single)",
+            "artist": "Example Artist",
+            "disc": 1,
+            "number": 1,
+            "title": "Shared Song",
+            "path": "Example Artist/Shared Song (Single)/01 - Shared Song.m4a",
+            "quality": {
+              "codec": "AAC",
+              "bit_depth": null,
+              "sample_rate": 44100,
+              "bitrate": 320
+            },
+            "exists": true
+          }
+        ],
+        "recommended_track_id": 5,
+        "ambiguous": false,
+        "value_type": null,
+        "actionable": null,
+        "created_at": "2026-12-19T06:55:40.132460Z"
+      }
+    ],
+    "next_cursor": null
+  },
+  "errors": {
+    "artwork_fetch_failed": {
+      "status": 502,
+      "body": {
+        "detail": "Couldn't fetch the artwork. Try again later.",
+        "code": "artwork_fetch_failed"
+      }
+    },
+    "not_actionable": {
+      "status": 409,
+      "body": {
+        "detail": "This item is informational.",
+        "code": "not_actionable"
+      }
+    },
+    "keeper_missing": {
+      "status": 409,
+      "body": {
+        "detail": "The copy you chose is no longer there. Rescan duplicates and try again.",
+        "code": "keeper_missing"
+      }
+    },
+    "keeper_changed": {
+      "status": 409,
+      "body": {
+        "detail": "The duplicate group changed since it was loaded",
+        "code": "keeper_changed"
+      }
+    }
+  }
+}

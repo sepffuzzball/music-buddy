@@ -1,0 +1,22 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: musicbuddy
+  labels:
+    app.kubernetes.io/name: musicbuddy
+    app.kubernetes.io/instance: musicbuddy
+    app.kubernetes.io/component: web
+spec:
+  # Replace with your cluster's ingress class. TLS is terminated by Pangolin (PGN-01).
+  ingressClassName: nginx
+  rules:
+    - host: musicbuddy.example.invalid
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: musicbuddy
+                port:
+                  name: http

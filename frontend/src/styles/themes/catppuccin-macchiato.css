@@ -1,0 +1,43 @@
+/* Catppuccin Macchiato, from catppuccin/palette.
+   One block of shadcn tokens (UI-03); dark mode, so dark: utilities
+   apply. */
+.theme-catppuccin-macchiato {
+  --background: #24273a;
+  --foreground: #cad3f5;
+  --card: #1e2030;
+  --card-foreground: #cad3f5;
+  --popover: #1e2030;
+  --popover-foreground: #cad3f5;
+  --primary: #c6a0f6;
+  --primary-foreground: #181926;
+  --secondary: #363a4f;
+  --secondary-foreground: #cad3f5;
+  --muted: #363a4f;
+  --muted-foreground: #a5adcb;
+  --accent: #363a4f;
+  --accent-foreground: #cad3f5;
+  /* AA text (UI-06): red #ed8796 lightened (OKLCH L 0.77, same hue) for 4.5:1 as text on its /20 tint. */
+  --destructive: #f7909f;
+  --warning: #eed49f;
+  --border: #363a4f;
+  --input: #494d64;
+  --ring: #c6a0f6;
+  --chart-1: #c6a0f6;
+  --chart-2: #8aadf4;
+  --chart-3: #a6da95;
+  --chart-4: #f5a97f;
+  --chart-5: #f5bde6;
+  --sidebar: #1e2030;
+  --sidebar-foreground: #b8c0e0;
+  --sidebar-primary: #c6a0f6;
+  --sidebar-primary-foreground: #181926;
+  --sidebar-accent: #363a4f;
+  --sidebar-accent-foreground: #cad3f5;
+  --sidebar-border: #363a4f;
+  --sidebar-ring: #c6a0f6;
+  --hero: #181926;
+  --hero-foreground: #cad3f5;
+  --hero-muted: #b8c0e0;
+  --hero-accent: #c6a0f6;
+  color-scheme: dark;
+}

@@ -1,0 +1,612 @@
+import * as React from "react"
+import { Link, useNavigate, useSearch } from "@tanstack/react-router"
+import {
+  Check,
+  Disc3,
+  ExternalLink,
+  FileSearch,
+  ListFilter,
+  ListTodo,
+  MicVocal,
+} from "lucide-react"
+
+import { useCurrentUser } from "@/api"
+import { AlbumArt } from "@/components/album-art"
+import { useAppUI } from "@/components/app-ui"
+import { EmptyState } from "@/components/empty-state"
+import {
+  ImportLibraryButton,
+  LibraryActions,
+  MonitorArtistButton,
+  QueueDownloadButton,
+  SearchTidalButton,
+} from "@/components/library-actions"
+import { PageHeader } from "@/components/page-header"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+} from "@/components/ui/input-group"
+import { Skeleton } from "@/components/ui/skeleton"
+import { Spinner } from "@/components/ui/spinner"
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { MetadataReview } from "@/components/metadata-review"
+import { MonitorControl } from "@/components/monitor-dialog"
+import type { Album, ArtistSummary, ReviewItem } from "@/demo"
+import {
+  useDebounced,
+  useLibraryPages,
+  useResolveReview,
+} from "@/hooks/use-library"
+import { useWanted } from "@/hooks/use-monitoring"
+import { useReviewCounts } from "@/hooks/use-review"
+import { libraryContent, parseMbid, policyLabel, yearOf } from "@/lib/library"
+import { releaseTypeLabel, wantedStatus } from "@/lib/monitoring"
+
+export const libraryTabs = ["albums", "artists", "wanted", "review"] as const
+export type LibraryTab = (typeof libraryTabs)[number]
+
+const gridClass =
+  "grid grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-3 lg:grid-cols-5 2xl:grid-cols-6"
+
+function GridSkeleton() {
+  return (
+    <ul className={gridClass} aria-hidden>
+      {Array.from({ length: 10 }, (_, i) => (
+        <li key={i} className="flex flex-col gap-2">
+          <Skeleton className="aspect-square rounded-md" />
+          <Skeleton className="h-4 w-3/4" />
+          <Skeleton className="h-4 w-1/2" />
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+function AlbumsGrid({
+  albums,
+  filtered,
+}: {
+  albums: Album[]
+  filtered: boolean
+}) {
+  const { openAlbum } = useAppUI()
+  if (!albums.length) {
+    return filtered ? (
+      <EmptyState
+        icon={ListFilter}
+        title="No matching albums"
+        description="Try another title or artist, or search TIDAL for it."
+      />
+    ) : (
+      <EmptyState
+        icon={Disc3}
+        title="Your library is empty"
+        description="Import your Plex music folder, or search TIDAL to download your first album."
+      >
+        <div className="flex flex-wrap justify-center gap-2">
+          <ImportLibraryButton />
+          <SearchTidalButton />
+        </div>
+      </EmptyState>
+    )
+  }
+  return (
+    <ul className={gridClass}>
+      {albums.map((album) => (
+        <li key={album.id}>
+          <button
+            type="button"
+            onClick={() => openAlbum(album.id)}
+            className="group flex w-full flex-col gap-2 rounded-lg text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-4 focus-visible:ring-offset-background"
+          >
+            <AlbumArt
+              src={album.art}
+              alt={`${album.title} cover`}
+              className="transition duration-300 group-hover:-translate-y-1 group-hover:shadow-lg"
+            />
+            <span className="min-w-0">
+              <span className="block truncate text-sm font-medium">
+                {album.title}
+              </span>
+              <span className="block truncate text-sm text-muted-foreground">
+                {album.artist}
+                {album.year ? ` · ${album.year}` : ""}
+              </span>
+            </span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+function ArtistsList({ artists }: { artists: ArtistSummary[] }) {
+  if (!artists.length) {
+    return (
+      <EmptyState
+        icon={MicVocal}
+        title="No artists yet"
+        description="Artists are grouped from your library after the first import, or added from TIDAL."
+      >
+        <SearchTidalButton variant="outline" />
+      </EmptyState>
+    )
+  }
+  return (
+    <ul className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+      {artists.map((artist) => (
+        <li
+          key={artist.id}
+          className="flex items-center gap-3 rounded-xl bg-card p-3 ring-1 ring-foreground/10"
+        >
+          <AlbumArt src={artist.art} alt="" className="size-12 rounded-full" />
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm font-medium">{artist.name}</p>
+            <p className="truncate text-xs text-muted-foreground">
+              {artist.albums} {artist.albums === 1 ? "album" : "albums"}
+              {artist.monitored && artist.policy
+                ? ` · ${policyLabel(artist.policy)}`
+                : ""}
+            </p>
+          </div>
+          {artist.libraryId !== undefined ? (
+            <MonitorControl
+              artist={{
+                id: artist.libraryId,
+                name: artist.name,
+                monitored: artist.monitored,
+                policy: artist.policy,
+                releaseTypes: artist.releaseTypes,
+              }}
+            />
+          ) : artist.tidalId ? (
+            <MonitorArtistButton
+              tidalId={artist.tidalId}
+              name={artist.name}
+              monitored={artist.monitored}
+            />
+          ) : (
+            <Badge variant={artist.monitored ? "soft" : "secondary"}>
+              {artist.monitored ? "Monitored" : "Not monitored"}
+            </Badge>
+          )}
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+function WantedTable({ q }: { q: string }) {
+  const wanted = useWanted()
+  if (wanted.isPending) return <GridSkeleton />
+  if (wanted.isError) {
+    return (
+      <p role="alert" className="text-sm text-destructive">
+        Couldn't load the wanted list: {wanted.error.message}
+      </p>
+    )
+  }
+  const { total } = wanted.data
+  const needle = q.toLowerCase()
+  const items = needle
+    ? wanted.data.items.filter((w) =>
+        `${w.title} ${w.artist}`.toLowerCase().includes(needle)
+      )
+    : wanted.data.items
+  if (!items.length && needle) {
+    return (
+      <EmptyState
+        icon={ListFilter}
+        title="No matching releases"
+        description="Try another title or artist."
+      />
+    )
+  }
+  if (!items.length) {
+    return (
+      <EmptyState
+        icon={ListTodo}
+        title="Nothing wanted"
+        description="Monitor an artist and the releases you don't have yet are listed here."
+      >
+        <SearchTidalButton variant="outline" />
+      </EmptyState>
+    )
+  }
+  return (
+    <div className="flex flex-col gap-6">
+      <div className="overflow-hidden rounded-xl ring-1 ring-foreground/10">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Release</TableHead>
+              <TableHead className="hidden sm:table-cell">Type</TableHead>
+              <TableHead className="hidden sm:table-cell">Year</TableHead>
+              <TableHead className="text-right">Status</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {items.map((w) => {
+              const status = wantedStatus(w.status, w.tidal_id)
+              const year = yearOf(w.date)
+              return (
+                <TableRow key={w.id}>
+                  <TableCell className="whitespace-normal">
+                    <div className="flex items-center gap-3">
+                      <AlbumArt
+                        src={w.cover}
+                        alt=""
+                        className="hidden size-10 shrink-0 sm:block"
+                      />
+                      <div className="min-w-0">
+                        <p className="font-medium">{w.title}</p>
+                        <p className="text-xs text-muted-foreground">
+                          {w.artist}
+                          <span className="sm:hidden">
+                            {" "}
+                            · {releaseTypeLabel(w.kind)}
+                            {year ? ` · ${year}` : ""}
+                          </span>
+                        </p>
+                      </div>
+                    </div>
+                  </TableCell>
+                  <TableCell className="hidden sm:table-cell">
+                    {releaseTypeLabel(w.kind)}
+                  </TableCell>
+                  <TableCell className="hidden tabular-nums sm:table-cell">
+                    {year ?? "–"}
+                  </TableCell>
+                  <TableCell className="text-right">
+                    {status.label === "Missing" && w.tidal_id ? (
+                      <QueueDownloadButton
+                        tidalId={w.tidal_id}
+                        title={w.title}
+                        status="wanted"
+                      />
+                    ) : (
+                      <Badge variant={status.tone}>{status.label}</Badge>
+                    )}
+                  </TableCell>
+                </TableRow>
+              )
+            })}
+          </TableBody>
+        </Table>
+      </div>
+      {wanted.hasNextPage && (
+        <div className="flex flex-col items-center gap-2">
+          <p className="text-xs text-muted-foreground tabular-nums">
+            Showing {items.length} of {total}
+          </p>
+          <Button
+            variant="outline"
+            disabled={wanted.isFetchingNextPage}
+            onClick={() => void wanted.fetchNextPage()}
+          >
+            {wanted.isFetchingNextPage && <Spinner data-icon="inline-start" />}
+            Show more
+          </Button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ReviewRow({ item, admin }: { item: ReviewItem; admin: boolean }) {
+  const resolve = useResolveReview()
+  const [value, setValue] = React.useState("")
+  const [touched, setTouched] = React.useState(false)
+  const mbid = parseMbid(value)
+  const invalid = touched && value.trim() !== "" && !mbid
+  const inputId = `mbid-${item.id}`
+  const errorId = `${inputId}-error`
+  const label = `${item.artist} · ${item.title}`
+  const lookup = `https://musicbrainz.org/search?type=recording&query=${encodeURIComponent(
+    `${item.title} ${item.artist}`
+  )}`
+
+  return (
+    <li className="flex flex-col gap-3 rounded-xl bg-card p-4 ring-1 ring-foreground/10 lg:flex-row lg:items-center">
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-medium">{label}</p>
+        <p className="mt-0.5 truncate text-xs text-muted-foreground">
+          Best guess: {item.album}
+        </p>
+      </div>
+      <Badge
+        variant="warning"
+        className="self-start tabular-nums lg:self-center"
+      >
+        {item.confidence}% match
+      </Badge>
+      {admin ? (
+        <form
+          className="flex flex-col gap-1.5 lg:w-[26rem]"
+          onSubmit={(e) => {
+            e.preventDefault()
+            setTouched(true)
+            if (mbid) resolve.mutate({ id: item.id, mbid, label })
+          }}
+        >
+          <label htmlFor={inputId} className="sr-only">
+            MusicBrainz ID for {label}
+          </label>
+          <div className="flex gap-2">
+            <InputGroup className="flex-1">
+              <InputGroupInput
+                id={inputId}
+                value={value}
+                onChange={(e) => setValue(e.target.value)}
+                onBlur={() => setTouched(true)}
+                placeholder="MusicBrainz ID or URL"
+                aria-invalid={invalid || undefined}
+                aria-describedby={invalid ? errorId : undefined}
+                className="font-mono text-xs"
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <InputGroupAddon align="inline-end">
+                <a
+                  href={lookup}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  className="flex items-center rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                  aria-label={`Look up ${label} on MusicBrainz (opens in a new tab)`}
+                >
+                  <ExternalLink className="size-4" aria-hidden />
+                </a>
+              </InputGroupAddon>
+            </InputGroup>
+            <Button
+              type="submit"
+              size="lg"
+              disabled={resolve.isPending || !mbid}
+              aria-label={`Match ${label}`}
+            >
+              {resolve.isPending ? (
+                <Spinner data-icon="inline-start" />
+              ) : (
+                <Check data-icon="inline-start" />
+              )}
+              Match
+            </Button>
+          </div>
+          {invalid && (
+            <p id={errorId} className="text-xs text-destructive">
+              That isn't a MusicBrainz ID. Paste the UUID or the page address.
+            </p>
+          )}
+        </form>
+      ) : (
+        <p className="text-xs text-muted-foreground lg:w-48 lg:text-right">
+          An admin confirms the match.
+        </p>
+      )}
+    </li>
+  )
+}
+
+function ReviewList({
+  review,
+  admin,
+}: {
+  review: ReviewItem[]
+  admin: boolean
+}) {
+  if (!review.length) {
+    return (
+      <EmptyState
+        icon={FileSearch}
+        title="Nothing to review"
+        description="Files matched with low confidence during import wait here for a quick check."
+        className={admin ? "p-6" : undefined}
+      />
+    )
+  }
+  return (
+    <ul className="flex flex-col gap-2">
+      {review.map((item) => (
+        <ReviewRow key={item.id} item={item} admin={admin} />
+      ))}
+    </ul>
+  )
+}
+
+/** "Show more" under a paged tab; albums and review page independently. */
+function ShowMore({
+  shown,
+  total,
+  pages,
+}: {
+  shown: number
+  total: number
+  pages: ReturnType<typeof useLibraryPages>
+}) {
+  return (
+    <div className="flex flex-col items-center gap-2">
+      <p className="text-xs text-muted-foreground tabular-nums">
+        Showing {shown} of {total}
+      </p>
+      <Button
+        variant="outline"
+        disabled={pages.isFetchingNextPage}
+        onClick={() => void pages.fetchNextPage()}
+      >
+        {pages.isFetchingNextPage && <Spinner data-icon="inline-start" />}
+        Show more
+      </Button>
+    </div>
+  )
+}
+
+export function LibraryPage() {
+  const search = useSearch({ from: "/library" })
+  const navigate = useNavigate({ from: "/library" })
+  const tab = search.tab ?? "albums"
+  const [filter, setFilter] = React.useState("")
+  const q = useDebounced(filter.trim())
+  const pages = useLibraryPages(q)
+  const content = React.useMemo(() => libraryContent(pages.data), [pages.data])
+  const loading = pages.isPending
+  const owners = content.artists.filter((a) => a.albums > 0).length
+  const filtering = pages.isFetching && !pages.isFetchingNextPage && !loading
+  const admin = useCurrentUser().role === "admin"
+  // Members only see import matches; tag and duplicate review is admin only.
+  const counts = useReviewCounts(admin)
+  const reviewCount =
+    content.review.length +
+    (counts.data ? counts.data.drift + counts.data.duplicate : 0)
+
+  return (
+    <>
+      <PageHeader
+        title="Library"
+        description={
+          content.library.length && !q
+            ? `${content.library.length} albums by ${owners} artists, shared by the household.`
+            : "Everything in your Plex music library, shared by the household."
+        }
+      >
+        <LibraryActions />
+      </PageHeader>
+      <Tabs
+        value={tab}
+        onValueChange={(value) =>
+          void navigate({ search: { tab: value as LibraryTab } })
+        }
+        className="gap-5"
+      >
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <TabsList>
+            <TabsTrigger value="albums">Albums</TabsTrigger>
+            <TabsTrigger value="artists">Artists</TabsTrigger>
+            <TabsTrigger value="wanted">Wanted</TabsTrigger>
+            <TabsTrigger value="review">
+              Review
+              {reviewCount > 0 && (
+                <Badge
+                  variant="warning"
+                  className="h-4 min-w-4 px-1 text-[0.65rem] tabular-nums"
+                >
+                  {reviewCount}
+                  <span className="sr-only"> to review</span>
+                </Badge>
+              )}
+            </TabsTrigger>
+          </TabsList>
+          <InputGroup className="sm:w-64">
+            <InputGroupAddon>
+              <ListFilter aria-hidden />
+            </InputGroupAddon>
+            <InputGroupInput
+              type="search"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="Filter library"
+              aria-label="Filter library"
+            />
+            {filtering && (
+              <InputGroupAddon align="inline-end">
+                <Spinner />
+              </InputGroupAddon>
+            )}
+          </InputGroup>
+        </div>
+        {pages.error && (
+          <p role="alert" className="text-sm text-destructive">
+            Couldn't load the library: {pages.error.message}
+          </p>
+        )}
+        <TabsContent value="albums" className="flex flex-col gap-6">
+          {loading ? (
+            <GridSkeleton />
+          ) : (
+            <AlbumsGrid albums={content.library} filtered={Boolean(q)} />
+          )}
+          {pages.hasNextPage && pages.data?.moreAlbums && (
+            <ShowMore
+              shown={content.all.length}
+              total={pages.data.total}
+              pages={pages}
+            />
+          )}
+        </TabsContent>
+        <TabsContent value="artists" className="flex flex-col gap-4">
+          {loading ? (
+            <GridSkeleton />
+          ) : (
+            <ArtistsList artists={content.artists} />
+          )}
+          {content.artists.length > 0 && (
+            <p className="text-xs text-muted-foreground">
+              Monitoring an artist adds their missing releases to{" "}
+              <Link
+                to="/library"
+                search={{ tab: "wanted" }}
+                className="text-primary underline-offset-4 hover:underline"
+              >
+                Wanted
+              </Link>
+              .
+            </p>
+          )}
+        </TabsContent>
+        <TabsContent value="wanted">
+          <WantedTable q={q} />
+        </TabsContent>
+        <TabsContent value="review" className="flex flex-col gap-10">
+          {admin && <MetadataReview />}
+          <section
+            aria-labelledby={admin ? "review-imports" : undefined}
+            aria-label={admin ? undefined : "Import matches"}
+            className="flex flex-col gap-4"
+          >
+            {admin && (
+              <div className="flex flex-col gap-0.5">
+                <div className="flex items-center gap-2">
+                  <h2 id="review-imports" className="text-base font-semibold">
+                    Import matches
+                  </h2>
+                  {content.review.length > 0 && (
+                    <Badge variant="secondary" className="tabular-nums">
+                      {content.review.length}
+                      <span className="sr-only"> open</span>
+                    </Badge>
+                  )}
+                </div>
+                <p className="text-sm text-muted-foreground">
+                  Files matched with low confidence during import. Paste the
+                  right MusicBrainz ID to match them.
+                </p>
+              </div>
+            )}
+            {loading ? (
+              <GridSkeleton />
+            ) : (
+              <ReviewList review={content.review} admin={admin} />
+            )}
+            {pages.hasNextPage && pages.data?.moreReview && (
+              <ShowMore
+                shown={content.review.length}
+                total={pages.data.review_total}
+                pages={pages}
+              />
+            )}
+          </section>
+        </TabsContent>
+      </Tabs>
+    </>
+  )
+}

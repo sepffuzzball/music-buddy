@@ -1,0 +1,30 @@
+# Example SOPS-encrypted Secret as an alternative to External Secrets.
+# Values below are encrypted placeholders. Replace the age recipient and re-encrypt
+# with the real values before applying:
+#   sops -e -i deploy/examples/sops.yaml
+# Then apply it in place of the ExternalSecret:
+#   kubectl apply -f deploy/examples/sops.yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: musicbuddy-secrets
+  namespace: musicbuddy
+  labels:
+    app.kubernetes.io/name: musicbuddy
+    app.kubernetes.io/instance: musicbuddy
+type: Opaque
+stringData:
+  DATABASE_URL: ENC[AES256_GCM,data:REPLACE_DATABASE_URL,type:str]
+  APP_KEY: ENC[AES256_GCM,data:REPLACE_APP_KEY,type:str]
+  BOOTSTRAP_USERNAME: ENC[AES256_GCM,data:REPLACE_BOOTSTRAP_USERNAME,type:str]
+  BOOTSTRAP_PASSWORD: ENC[AES256_GCM,data:REPLACE_BOOTSTRAP_PASSWORD,type:str]
+sops:
+  age:
+    - recipient: age1replacewithyouragepublickey
+      enc: |
+        -----BEGIN AGE ENCRYPTED FILE-----
+        REPLACE_WITH_ENCRYPTED_DATA_KEY
+        -----END AGE ENCRYPTED FILE-----
+  lastmodified: "2026-12-17T00:00:00Z"
+  mac: ENC[AES256_GCM,data:REPLACE_MAC,type:str]
+  version: 3.8.1

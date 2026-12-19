@@ -1,0 +1,11 @@
+{
+  "id": "55555555-5555-5555-5555-555555555555",
+  "name": "Fake Genre Artist",
+  "genres": [
+    {"name": "Post-Rock", "count": 3},
+    {"name": "Shoegaze", "count": 1}
+  ],
+  "tags": [
+    {"name": "fallback-tag", "count": 5}
+  ]
+}

@@ -1,0 +1,79 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: musicbuddy-alerts
+  labels:
+    app.kubernetes.io/name: musicbuddy
+    app.kubernetes.io/instance: musicbuddy
+    app.kubernetes.io/component: monitoring
+spec:
+  groups:
+    - name: musicbuddy
+      rules:
+        - alert: MusicBuddyDown
+          expr: absent(up{job="musicbuddy"}) or up{job="musicbuddy"} == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: MusicBuddy is down
+            description: The MusicBuddy scrape target has been absent or down for 5 minutes.
+
+        - alert: TidalBlocked
+          expr: musicbuddy_provider_blocked{provider="tidal"} == 1
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: TIDAL provider is blocked
+            description: TIDAL has been backed off or paused for more than 30 minutes.
+
+        - alert: Tidal429Streak
+          expr: musicbuddy_provider_consecutive_429{provider="tidal"} >= 2
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: TIDAL is returning repeated HTTP 429 responses
+            description: TIDAL has returned consecutive HTTP 429 responses; downloads may pause soon.
+
+        - alert: JobsFailing
+          expr: musicbuddy_job_failures_24h > 5
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: MusicBuddy jobs are failing
+            description: More than 5 job runs failed in the last 24 hours for a job kind.
+
+        - alert: QueueStuck
+          expr: |
+            (
+              sum(musicbuddy_jobs{status="queued"}) > 0
+              and on() musicbuddy_downloads_completed_24h == 0
+            )
+            unless on() musicbuddy_provider_blocked{provider="tidal"} == 1
+          for: 6h
+          labels:
+            severity: warning
+          annotations:
+            summary: MusicBuddy download queue is stuck
+            description: Queued jobs have waited 6 hours without a completed download while TIDAL is not blocked.
+
+        - alert: LinkDown
+          expr: musicbuddy_link_up{link=~"tidal_download|plex"} == 0
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: MusicBuddy core link is down
+            description: A core MusicBuddy link (TIDAL download or Plex webhook) has been missing for 30 minutes.
+
+        - alert: MetricsScrapeError
+          expr: musicbuddy_metrics_scrape_error == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: MusicBuddy metrics scrape failed
+            description: The MusicBuddy metrics endpoint could not query the database.

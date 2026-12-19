@@ -1,0 +1,42 @@
+/* Catppuccin Mocha, from catppuccin/palette.
+   One block of shadcn tokens (UI-03); dark mode, so dark: utilities
+   apply. */
+.theme-catppuccin-mocha {
+  --background: #1e1e2e;
+  --foreground: #cdd6f4;
+  --card: #181825;
+  --card-foreground: #cdd6f4;
+  --popover: #181825;
+  --popover-foreground: #cdd6f4;
+  --primary: #cba6f7;
+  --primary-foreground: #11111b;
+  --secondary: #313244;
+  --secondary-foreground: #cdd6f4;
+  --muted: #313244;
+  --muted-foreground: #a6adc8;
+  --accent: #313244;
+  --accent-foreground: #cdd6f4;
+  --destructive: #f38ba8;
+  --warning: #f9e2af;
+  --border: #313244;
+  --input: #45475a;
+  --ring: #cba6f7;
+  --chart-1: #cba6f7;
+  --chart-2: #89b4fa;
+  --chart-3: #a6e3a1;
+  --chart-4: #fab387;
+  --chart-5: #f5c2e7;
+  --sidebar: #181825;
+  --sidebar-foreground: #bac2de;
+  --sidebar-primary: #cba6f7;
+  --sidebar-primary-foreground: #11111b;
+  --sidebar-accent: #313244;
+  --sidebar-accent-foreground: #cdd6f4;
+  --sidebar-border: #313244;
+  --sidebar-ring: #cba6f7;
+  --hero: #11111b;
+  --hero-foreground: #cdd6f4;
+  --hero-muted: #bac2de;
+  --hero-accent: #cba6f7;
+  color-scheme: dark;
+}

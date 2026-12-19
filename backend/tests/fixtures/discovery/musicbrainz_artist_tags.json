@@ -1,0 +1,9 @@
+{
+  "id": "66666666-6666-6666-6666-666666666666",
+  "name": "Fake Tag Artist",
+  "genres": [],
+  "tags": [
+    {"name": "shoegaze", "count": 20},
+    {"name": "dream pop", "count": 8}
+  ]
+}

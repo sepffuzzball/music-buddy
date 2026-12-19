@@ -1,0 +1,26 @@
+# Gateway API variant of deploy/ingress.yaml for clusters that route with HTTPRoute.
+# Apply this instead of the Ingress when your cluster uses Gateway API.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: musicbuddy
+  namespace: musicbuddy
+  labels:
+    app.kubernetes.io/name: musicbuddy
+    app.kubernetes.io/instance: musicbuddy
+    app.kubernetes.io/component: web
+spec:
+  # Replace with the Gateway that fronts the Pangolin resource.
+  parentRefs:
+    - name: main
+      namespace: default
+  hostnames:
+    - musicbuddy.example.invalid
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: musicbuddy
+          port: 80

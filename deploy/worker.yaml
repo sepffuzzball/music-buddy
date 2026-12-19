@@ -1,0 +1,110 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: musicbuddy-worker
+  labels:
+    app.kubernetes.io/name: musicbuddy
+    app.kubernetes.io/instance: musicbuddy
+    app.kubernetes.io/component: worker
+spec:
+  # One worker holds the scheduler lock (ARCH-02, K8S-03).
+  replicas: 1
+  revisionHistoryLimit: 3
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: musicbuddy
+      app.kubernetes.io/instance: musicbuddy
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: musicbuddy
+        app.kubernetes.io/instance: musicbuddy
+        app.kubernetes.io/component: worker
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        # Replace UID/GID/fsGroup to match the library share owner (IMG-02, K8S-04).
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: migrate
+          image: ghcr.io/sepffuzzball/musicbuddy:0.1.0 # {"$imagepolicy": "flux-system:musicbuddy"}
+          imagePullPolicy: IfNotPresent
+          args:
+            - migrate
+          envFrom:
+            - configMapRef:
+                name: musicbuddy-config
+            - secretRef:
+                name: musicbuddy-secrets
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: worker
+          image: ghcr.io/sepffuzzball/musicbuddy:0.1.0 # {"$imagepolicy": "flux-system:musicbuddy"}
+          imagePullPolicy: IfNotPresent
+          args:
+            - worker
+          envFrom:
+            - configMapRef:
+                name: musicbuddy-config
+            - secretRef:
+                name: musicbuddy-secrets
+          # Worker needs more memory because ffmpeg, flac and rsgain run here.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 1Gi
+            limits:
+              memory: 2Gi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: library
+              mountPath: /library
+            - name: staging
+              mountPath: /staging
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: library
+          persistentVolumeClaim:
+            claimName: musicbuddy-library
+        - name: staging
+          persistentVolumeClaim:
+            claimName: musicbuddy-staging
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi

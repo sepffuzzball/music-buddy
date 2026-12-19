@@ -1,0 +1,26 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: musicbuddy
+  labels:
+    app.kubernetes.io/name: musicbuddy
+    app.kubernetes.io/instance: musicbuddy
+    app.kubernetes.io/component: monitoring
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: musicbuddy
+      app.kubernetes.io/instance: musicbuddy
+      app.kubernetes.io/component: web
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+      # If METRICS_TOKEN is set in the app configuration, point Prometheus at a
+      # Secret holding the same token under the bearerTokenFile or authorization
+      # settings supported by your Prometheus Operator version, for example:
+      # authorization:
+      #   credentials:
+      #     name: musicbuddy-secrets
+      #     key: METRICS_TOKEN

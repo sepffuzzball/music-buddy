@@ -1,0 +1,65 @@
+{
+  "drift": {
+    "items": [
+      {
+        "id": 9001,
+        "kind": "drift",
+        "status": "open",
+        "album": {
+          "id": 900,
+          "title": "Example Album",
+          "artist": "Example Artist"
+        },
+        "track": null,
+        "field": "label",
+        "value_type": "catalog_entry",
+        "actionable": true,
+        "current": {
+          "label": "Example Records",
+          "catno": "EX-001"
+        },
+        "proposed": {
+          "label": "Example Records",
+          "catno": "EX-002"
+        },
+        "source": "musicbrainz",
+        "candidates": [],
+        "recommended_track_id": null,
+        "ambiguous": false,
+        "created_at": "2026-12-01T02:00:00Z"
+      },
+      {
+        "id": 9002,
+        "kind": "drift",
+        "status": "open",
+        "album": {
+          "id": 900,
+          "title": "Example Album",
+          "artist": "Example Artist"
+        },
+        "track": {
+          "id": 9002,
+          "title": "Fifth Track",
+          "disc": 1,
+          "number": 5
+        },
+        "field": "track_position",
+        "value_type": "track_position",
+        "actionable": true,
+        "current": {
+          "disc": 1
+        },
+        "proposed": {
+          "disc": 1,
+          "number": 5
+        },
+        "source": "musicbrainz",
+        "candidates": [],
+        "recommended_track_id": null,
+        "ambiguous": false,
+        "created_at": "2026-12-01T01:00:00Z"
+      }
+    ],
+    "next_cursor": null
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "toptags": {
+    "tag": [
+      {"name": "Dream Pop", "count": 100},
+      {"name": "Indie", "count": 50},
+      {"name": "Ambient", "count": 10},
+      {"name": "Rare", "count": 9}
+    ]
+  }
+}

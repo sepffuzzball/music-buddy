@@ -1,0 +1,51 @@
+/* Tokyo Night (Day), from folke/tokyonight.nvim.
+   One block of shadcn tokens (UI-03); light mode, so dark: utilities
+   stay off.
+   AA adjustments (UI-06): Day is low contrast by design, so: primary is a
+   darkened fg blue (see below; blue #2e7de9 misses 4.5:1 with any text) and blue stays
+   the ring; card/popover/primary text use the lighter #e9e9ed; text on
+   darker surfaces (#2f4f9e) and muted-foreground (#4a5687) are darkened fg
+   / fg_dark; destructive and warning are darkened (see below). The hero
+   uses Night. */
+.theme-tokyo-night-day {
+  --background: #e1e2e7;
+  --foreground: #3760bf;
+  --card: #e9e9ed;
+  --card-foreground: #3760bf;
+  --popover: #e9e9ed;
+  --popover-foreground: #3760bf;
+  /* AA text (UI-06): fg blue #3760bf darkened (OKLCH L 0.47, same hue) for 4.5:1 as text on its 12% tint (soft badges). */
+  --primary: #2c54b2;
+  --primary-foreground: #e9e9ed;
+  --secondary: #d0d5e3;
+  --secondary-foreground: #2f4f9e;
+  --muted: #d0d5e3;
+  --muted-foreground: #4a5687;
+  --accent: #c4c8da;
+  --accent-foreground: #2f4f9e;
+  /* AA text (UI-06): red1 #c64343 darkened (OKLCH L 0.44, same hue) for 4.5:1 as text on the page, cards and its /20 tint. */
+  --destructive: #9b131f;
+  /* AA text (UI-06): yellow #8c6c3e darkened (OKLCH L 0.46, same hue) for 4.5:1 as text on its /15 tint. */
+  --warning: #6e5124;
+  --border: #c4c8da;
+  --input: #a8aecb;
+  --ring: #2e7de9;
+  --chart-1: #2e7de9;
+  --chart-2: #587539;
+  --chart-3: #9854f1;
+  --chart-4: #b15c00;
+  --chart-5: #007197;
+  --sidebar: #d0d5e3;
+  --sidebar-foreground: #2f4f9e;
+  --sidebar-primary: #2c54b2;
+  --sidebar-primary-foreground: #e9e9ed;
+  --sidebar-accent: #c4c8da;
+  --sidebar-accent-foreground: #2f4f9e;
+  --sidebar-border: #c4c8da;
+  --sidebar-ring: #2e7de9;
+  --hero: #1a1b26;
+  --hero-foreground: #c0caf5;
+  --hero-muted: #a9b1d6;
+  --hero-accent: #7aa2f7;
+  color-scheme: light;
+}

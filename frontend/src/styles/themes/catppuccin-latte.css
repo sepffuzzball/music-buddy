@@ -1,0 +1,48 @@
+/* Catppuccin Latte, from catppuccin/palette.
+   One block of shadcn tokens (UI-03); light mode, so dark: utilities
+   stay off.
+   AA adjustments (UI-06): muted is crust (surface0 is too dark under
+   subtext1); muted-foreground is subtext1; destructive and warning are
+   darkened (see below; yellow #df8e1d is 2.3:1). The hero uses Mocha. */
+.theme-catppuccin-latte {
+  --background: #eff1f5;
+  --foreground: #4c4f69;
+  --card: #e6e9ef;
+  --card-foreground: #4c4f69;
+  --popover: #e6e9ef;
+  --popover-foreground: #4c4f69;
+  /* AA text (UI-06): mauve #8839ef darkened (OKLCH L 0.51, same hue) for 4.5:1 as text on cards and its 12% tint (soft badges). */
+  --primary: #7b25df;
+  --primary-foreground: #eff1f5;
+  --secondary: #ccd0da;
+  --secondary-foreground: #4c4f69;
+  --muted: #dce0e8;
+  --muted-foreground: #5c5f77;
+  --accent: #ccd0da;
+  --accent-foreground: #4c4f69;
+  /* AA text (UI-06): red #d20f39 darkened (OKLCH L 0.42, same hue) for 4.5:1 as text on cards and its /20 tint. */
+  --destructive: #a30012;
+  /* AA text (UI-06): yellow #df8e1d darkened (OKLCH L 0.47, same hue) for 4.5:1 as text on cards and its /15 tint. */
+  --warning: #864c00;
+  --border: #ccd0da;
+  --input: #bcc0cc;
+  --ring: #8839ef;
+  --chart-1: #8839ef;
+  --chart-2: #1e66f5;
+  --chart-3: #40a02b;
+  --chart-4: #fe640b;
+  --chart-5: #ea76cb;
+  --sidebar: #e6e9ef;
+  --sidebar-foreground: #4c4f69;
+  --sidebar-primary: #7b25df;
+  --sidebar-primary-foreground: #eff1f5;
+  --sidebar-accent: #ccd0da;
+  --sidebar-accent-foreground: #4c4f69;
+  --sidebar-border: #ccd0da;
+  --sidebar-ring: #8839ef;
+  --hero: #1e1e2e;
+  --hero-foreground: #cdd6f4;
+  --hero-muted: #bac2de;
+  --hero-accent: #cba6f7;
+  color-scheme: light;
+}

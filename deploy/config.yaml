@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: musicbuddy-config
+  labels:
+    app.kubernetes.io/name: musicbuddy
+    app.kubernetes.io/instance: musicbuddy
+    app.kubernetes.io/component: config
+data:
+  # Replace with the Pangolin public hostname (PGN-06). Reserved example host.
+  PUBLIC_BASE_URL: "https://musicbuddy.example.invalid"
+  # Comma-separated Plex account IDs, for example "12345678,23456789".
+  PLEX_ADMIN_IDS: ""
+  PLEX_MEMBER_IDS: ""
+  # Demo mode uses fakes and makes no live external calls. Keep false in production.
+  DEMO_MODE: "false"
+  # Container mount paths matching the volumeMounts in web.yaml and worker.yaml.
+  LIBRARY_PATH: "/library"
+  STAGING_PATH: "/staging"
+  # Comma-separated Pangolin connector IPs/CIDRs trusted for forwarded and
+  # identity headers (PGN-05). Empty means trust none until set in an overlay.
+  TRUSTED_PROXY_IPS: ""

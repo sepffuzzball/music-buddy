@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: release-main
+  queue: max
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+
+jobs:
+  ci:
+    name: CI
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    name: Version
+    needs: ci
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      major_minor: ${{ steps.version.outputs.major_minor }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - id: version
+        run: python3 .github/scripts/version.py
+
+  release:
+    name: Tag and GitHub Release
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create tag and release
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            TARGET="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+            if [ "${TARGET}" != "${GITHUB_SHA}" ]; then
+              echo "::error::Tag ${TAG} already exists at ${TARGET}, not ${GITHUB_SHA}"
+              exit 1
+            fi
+            echo "Tag ${TAG} already exists at ${GITHUB_SHA}"
+          else
+            git tag -a "${TAG}" -m "${TAG}"
+            git push origin "refs/tags/${TAG}"
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists"
+          else
+            gh release create "${TAG}" --title "${TAG}" --generate-notes --verify-tag
+          fi
+
+  image:
+    name: Build and push image
+    needs:
+      - version
+      - release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute short sha and alias gate
+        id: sha
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          SHORT="${GITHUB_SHA::7}"
+          echo "short=${SHORT}" >> "$GITHUB_OUTPUT"
+          LATEST="$(git tag --list 'v*' \
+            | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
+            | sed 's/^v//' | sort -V | tail -n 1 || true)"
+          if [ -z "${LATEST}" ]; then
+            LATEST="${VERSION}"
+          fi
+          TAGS="ghcr.io/sepffuzzball/musicbuddy:${VERSION}"$'\n'"ghcr.io/sepffuzzball/musicbuddy:sha-${SHORT}"
+          if [ "$(printf '%s\n%s\n' "${VERSION}" "${LATEST}" | sort -V | tail -n 1)" = "${VERSION}" ]; then
+            MINOR="${VERSION%.*}"
+            TAGS="${TAGS}"$'\n'"ghcr.io/sepffuzzball/musicbuddy:${MINOR}"$'\n'"ghcr.io/sepffuzzball/musicbuddy:latest"
+            echo "Publishing version, minor and latest aliases (latest release is ${LATEST})"
+          else
+            echo "::notice::Rerun of older release ${VERSION} (latest is ${LATEST}); publishing immutable tags only, not ${VERSION%.*} or latest"
+          fi
+          {
+            echo "tags<<EOF"
+            echo "${TAGS}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.sha.outputs.tags }}
+          build-args: |
+            VERSION=${{ needs.version.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true

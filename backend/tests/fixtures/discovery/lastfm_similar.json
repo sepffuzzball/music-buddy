@@ -1,0 +1,16 @@
+{
+  "similarartists": {
+    "artist": [
+      {
+        "name": "Fake Similar One",
+        "mbid": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        "match": "0.95"
+      },
+      {
+        "name": "Fake Similar Two",
+        "mbid": "",
+        "match": "0.5"
+      }
+    ]
+  }
+}
