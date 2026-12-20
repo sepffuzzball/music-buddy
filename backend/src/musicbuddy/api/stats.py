@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel
@@ -164,6 +165,18 @@ def _resolve_scope(
     )
 
 
+def _resolve_stats_timezone(tz: str | None, default: str) -> str:
+    if tz is None:
+        return default
+    if len(tz) > 64:
+        raise HTTPException(status_code=422, detail="Unknown time zone.")
+    try:
+        ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise HTTPException(status_code=422, detail="Unknown time zone.") from None
+    return tz
+
+
 @router.get("/api/stats", response_model=StatsOut)
 def get_stats(
     request: Request,
@@ -172,18 +185,20 @@ def get_stats(
     range_: Literal["week", "month", "year", "all"] = Query(
         "month", alias="range"
     ),
+    tz: str | None = None,
     db: Session = Depends(access.database),
     current: User = Depends(access.user),
 ) -> StatsOut:
     settings = _settings(request)
     scoped_user_id, household = _resolve_scope(db, current, scope, user_id)
     app_settings = load_app_settings(db, settings.app_key)
+    timezone = _resolve_stats_timezone(tz, app_settings.timezone)
     result = listening_stats.compute_stats(
         db,
         user_id=scoped_user_id,
         household=household,
         range_=range_,
-        timezone=app_settings.timezone,
+        timezone=timezone,
     )
     return StatsOut.model_validate(result)
 

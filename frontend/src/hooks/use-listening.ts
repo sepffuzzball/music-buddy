@@ -43,11 +43,23 @@ export function useNowPlaying() {
   })
 }
 
+/** The viewer's browser time zone, if it reports one. */
+export function browserTimeZone(): string | undefined {
+  try {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
+    return zone || undefined
+  } catch {
+    return undefined
+  }
+}
+
 export function useStats(query: StatsQuery, enabled = true) {
   const { client, mode, userId } = useLibraryClient()
+  const tz = browserTimeZone()
+  const scoped = tz ? { ...query, tz } : query
   return useQuery({
-    queryKey: [...libraryKeys.listening(mode, userId), "stats", query],
-    queryFn: () => client.stats(query),
+    queryKey: [...libraryKeys.listening(mode, userId), "stats", scoped],
+    queryFn: () => client.stats(scoped),
     enabled,
     placeholderData: keepPreviousData,
     staleTime: 60_000,

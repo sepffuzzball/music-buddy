@@ -667,12 +667,88 @@ function scopeFilter(
   return fail(422, "scope must be me, household or user")
 }
 
+const WEEKDAY_INDEX: Record<string, number> = {
+  Sun: 6,
+  Mon: 0,
+  Tue: 1,
+  Wed: 2,
+  Thu: 3,
+  Fri: 4,
+  Sat: 5,
+}
+
+interface ZonedParts {
+  year: number
+  month: number
+  day: number
+  hour: number
+  minute: number
+  weekday: number
+}
+
+function zonedParts(at: number, tz: string): ZonedParts | null {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+      weekday: "short",
+    }).formatToParts(new Date(at))
+    const value = (type: string) =>
+      parts.find((part) => part.type === type)?.value ?? ""
+    const weekday = WEEKDAY_INDEX[value("weekday")]
+    const year = Number(value("year"))
+    const month = Number(value("month"))
+    const day = Number(value("day"))
+    const hour = Number(value("hour"))
+    const minute = Number(value("minute"))
+    if (
+      weekday === undefined ||
+      !Number.isInteger(year) ||
+      !Number.isInteger(month) ||
+      !Number.isInteger(day) ||
+      !Number.isInteger(hour) ||
+      !Number.isInteger(minute)
+    ) {
+      return null
+    }
+    return { year, month, day, hour, minute, weekday }
+  } catch {
+    return null
+  }
+}
+
+function monthStart(at: number, tz: string | null): number {
+  const d = new Date(at)
+  const fallback = new Date(d.getFullYear(), d.getMonth(), 1).getTime()
+  if (!tz) return fallback
+  const local = zonedParts(at, tz)
+  if (!local) return fallback
+  const wall = Date.UTC(local.year, local.month - 1, 1)
+  const wallLocal = zonedParts(wall, tz)
+  if (!wallLocal) return fallback
+  const offset =
+    Date.UTC(
+      wallLocal.year,
+      wallLocal.month - 1,
+      wallLocal.day,
+      wallLocal.hour,
+      wallLocal.minute
+    ) - wall
+  return wall - offset
+}
+
 function stats(
   ls: ListeningSimState,
   listens: SimListen[],
   range: StatsRange,
   req: ListeningRequest,
-  now: number
+  now: number,
+  tz: string | null
 ): ListeningStats {
   const since = now - RANGE_MS[range]
   const inRange = listens.filter((l) => l.at >= since && l.at <= now)
@@ -691,9 +767,15 @@ function stats(
   const byWeekday = Array.from({ length: 7 }, () => 0)
   let totalMs = 0
   for (const l of inRange) {
-    const d = new Date(l.at)
-    byHour[d.getHours()]!++
-    byWeekday[(d.getDay() + 6) % 7]!++
+    const local = tz ? zonedParts(l.at, tz) : null
+    if (local) {
+      byHour[local.hour]!++
+      byWeekday[local.weekday]!++
+    } else {
+      const d = new Date(l.at)
+      byHour[d.getHours()]!++
+      byWeekday[(d.getDay() + 6) % 7]!++
+    }
     totalMs += l.duration_ms
   }
   // Artists whose first play (in this scope, ever) falls in this month.
@@ -703,8 +785,7 @@ function stats(
     const seen = first.get(l.artist)
     if (seen === undefined || l.at < seen) first.set(l.artist, l.at)
   }
-  const d = new Date(now)
-  const monthStart = new Date(d.getFullYear(), d.getMonth(), 1).getTime()
+  const monthStartAt = monthStart(now, tz)
   void ls
   return {
     top_artists: count((l) => l.artist).map(({ key, plays }) => ({
@@ -726,7 +807,7 @@ function stats(
     by_hour: byHour,
     by_weekday: byWeekday,
     new_artists: [...first]
-      .filter(([, at]) => at >= monthStart)
+      .filter(([, at]) => at >= monthStartAt)
       .sort((a, b) => b[1] - a[1])
       .map(([name, at]) => ({
         name,
@@ -844,9 +925,10 @@ export function handleListening(
     const range = (p("range") || "month") as StatsRange
     if (!(range in RANGE_MS))
       return fail(422, "range must be week, month, year or all")
+    const tz = p("tz") || null
     return {
       status: 200,
-      body: stats(ls, allListens(ls).filter(filter), range, req, now),
+      body: stats(ls, allListens(ls).filter(filter), range, req, now, tz),
     }
   }
 

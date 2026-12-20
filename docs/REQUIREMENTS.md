@@ -393,6 +393,7 @@ Open questions
 [ ] (2026-12-19) Stats parity uses Python name ordering for top-artist ties; on a non-C database collation, tie order may differ from SQL ordering. (PERF-01)
 [ ] (2026-12-19) Four one-off e2e failures seen during M4/M5 runs did not reproduce; watch for flakiness. (QA-03)
 [x] (2026-12-19) frontend/public/art demo covers: confirm they're licensed for distribution or replace them with generated art before release. Resolved 2026-12-19: replaced with original generated placeholder art before the first push. (UI)
+[ ] (2026-12-19) Stats in the viewer's time zone (tz param) are slower than UTC: household all-time at 1M listens is ~310 ms p95 over a few years of history and ~470 ms p95 over 2005-2026, under the 500 ms PERF-01 limit but with little headroom. Next step if needed: a per-hour listen rollup table maintained on every listen write path. (PERF-01, LST)
 Decisions
 Topic	Decision	Requirement
 Download account	One shared TIDAL account does every download	USR-06

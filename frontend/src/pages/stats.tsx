@@ -55,7 +55,11 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
-import { useRecentListens, useStats } from "@/hooks/use-listening"
+import {
+  browserTimeZone,
+  useRecentListens,
+  useStats,
+} from "@/hooks/use-listening"
 import { useHouseholdUsers } from "@/hooks/use-monitoring"
 import { formatDate, timeAgo } from "@/lib/format"
 import {
@@ -220,6 +224,7 @@ function TopTracks({ items }: { items: ListeningStats["top_tracks"] }) {
 /** 24 bars; screen readers (and anyone who asks) get the table instead. */
 function HourChart({ byHour }: { byHour: number[] }) {
   const [table, setTable] = React.useState(false)
+  const tz = browserTimeZone()
   const max = Math.max(1, ...byHour)
   const peak = peakIndex(byHour)
   const captionId = React.useId()
@@ -295,6 +300,11 @@ function HourChart({ byHour }: { byHour: number[] }) {
             </TableBody>
           </Table>
         </div>
+        {tz && (
+          <p className="mt-3 text-sm text-muted-foreground">
+            Times shown in {tz}
+          </p>
+        )}
       </CardContent>
     </Card>
   )

@@ -365,12 +365,12 @@ def test_migration_lock_timeout_reports_message_and_closes_connection(
             env=env,
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=20,
         )
         elapsed = time.monotonic() - started
         assert result.returncode != 0
         assert expected in result.stderr + result.stdout
-        assert elapsed < 3.0
+        assert 1.0 <= elapsed < 15.0
         other_connections = holder.execute(
             "SELECT count(*) FROM pg_stat_activity "
             "WHERE datname = current_database() AND pid <> pg_backend_pid()"

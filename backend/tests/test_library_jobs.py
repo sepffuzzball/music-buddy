@@ -435,6 +435,144 @@ def test_import_scan_is_offline_idempotent_and_reviews_missing_mbids(
 
 
 
+
+def test_import_defers_mbids_when_musicbrainz_unavailable_and_fills_on_reimport(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library_root = tmp_path / "library"
+    base_tags: dict[str, Any] = {
+        "ALBUMARTIST": "Import Artist",
+        "ARTIST": "Import Artist",
+        "ALBUM": "Import Album",
+        "BARCODE": "0123456789012",
+    }
+    isrcs = [f"USAAA24000{index:02d}" for index in range(1, 8)]
+    for index, isrc in enumerate(isrcs, start=1):
+        write_flac(
+            library_root
+            / "Import Artist"
+            / "Import Album"
+            / f"{index:02d} - Track {index}.flac",
+            {
+                **base_tags,
+                "TITLE": f"Track {index}",
+                "TRACKNUMBER": str(index),
+                "ISRC": isrc,
+            },
+        )
+
+    requests: list[httpx.Request] = []
+    sleeps: list[float] = []
+    clock = {"now": 1000.0}
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(float(seconds))
+        clock["now"] += float(seconds)
+
+    def unavailable_handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(503, text="unavailable")
+
+    healthy = FakeMusicBrainzProvider(
+        recordings_by_isrc={
+            isrc: f"rec-mbid-{index}" for index, isrc in enumerate(isrcs, start=1)
+        },
+        releases_by_barcode={"0123456789012": "release-mbid-1"},
+    )
+    healthy_state = {"enabled": False}
+
+    def provider_for(db: Any, settings: Any) -> Any:
+        if healthy_state["enabled"]:
+            return healthy
+        return MusicBrainzClient(
+            db,
+            settings,
+            transport=httpx.MockTransport(unavailable_handler),
+            sleep=fake_sleep,
+            now=lambda: clock["now"],
+        )
+
+    monkeypatch.setattr(library, "musicbrainz_provider_for", provider_for)
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(tmp_path / "staging"),
+    )
+    expected_warning = (
+        "MusicBrainz was unavailable; 7 tracks were imported without MusicBrainz "
+        "IDs. Run the import again later to fill them in."
+    )
+
+    with migrated_factory(fresh_db_url) as factory:
+        with factory() as db:
+            settings_store.update(db, {"musicbrainz_rps": 100.0})
+        job_id = create_job(factory, "import", {})
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None
+            job.status = "queued"
+            job.claim_token = None
+            job.next_run = utcnow()
+            db.commit()
+
+        assert dispatch.run_next(settings) is True
+
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None
+            assert job.status == "done"
+            assert job.progress == 100
+            assert expected_warning in job_warnings(job)
+            album = db.scalar(select(Album))
+            assert album is not None
+            assert album.mbid is None
+            assert album.extra.get("mb_lookup") == "deferred"
+            tracks = db.scalars(select(Track).order_by(Track.path)).all()
+            assert len(tracks) == 7
+            for track in tracks:
+                assert track.mbid is None
+                assert track.extra.get("mb_lookup") == "deferred"
+                assert track.extra.get("match_source") == "deferred"
+        # Five failed MB lookups each retry four times (5 HTTP attempts each).
+        assert len(requests) == 25
+        retry_waits = [value for value in sleeps if value >= 1.0]
+        assert len(retry_waits) == 20
+
+        healthy_state["enabled"] = True
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None
+            job.status = "queued"
+            job.claim_token = None
+            job.next_run = utcnow()
+            db.commit()
+
+        assert dispatch.run_next(settings) is True
+
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None
+            assert job.status == "done"
+            album = db.scalar(select(Album))
+            assert album is not None
+            assert album.mbid == "release-mbid-1"
+            assert "mb_lookup" not in album.extra
+            tracks = db.scalars(select(Track).order_by(Track.path)).all()
+            assert len(tracks) == 7
+            assert [track.mbid for track in tracks] == [
+                f"rec-mbid-{index}" for index in range(1, 8)
+            ]
+            for track in tracks:
+                assert "mb_lookup" not in track.extra
+                assert track.extra.get("match_source") == "isrc"
+        assert len(requests) == 25
+        assert healthy.release_calls == ["0123456789012"]
+        assert len(healthy.recording_calls) == 7
+
+
 def test_import_backfills_and_clears_local_art_on_existing_album(
     fresh_db_url: str,
     settings_factory: Any,
@@ -4332,7 +4470,7 @@ def test_musicbrainz_provider_uses_ua_shared_postgres_cache_and_rate_lock(
                 assert match.mbid == "mb-recording-1"
                 assert match.matched_by == "isrc"
                 assert requests[0].headers["User-Agent"] == (
-                    "MusicBuddy/9.9.9 ( https://github.com/sepffuzzball/musicbuddy )"
+                    "MusicBuddy/9.9.9 ( https://github.com/sepffuzzball/music-buddy )"
                 )
                 assert sleeps == []
 

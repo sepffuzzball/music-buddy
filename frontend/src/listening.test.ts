@@ -218,6 +218,27 @@ describe("listening simulation", () => {
     expect(empty.new_artists).toEqual([])
   })
 
+  it("buckets simulated stats by the requested time zone", async () => {
+    const api = sim("demo")
+    const utc = await api.stats({
+      scope: "household",
+      range: "all",
+      tz: "UTC",
+    })
+    const newYork = await api.stats({
+      scope: "household",
+      range: "all",
+      tz: "America/New_York",
+    })
+    expect(newYork.total_plays).toBe(utc.total_plays)
+    expect(newYork.by_hour.reduce((a, b) => a + b, 0)).toBe(newYork.total_plays)
+    expect(newYork.by_weekday.reduce((a, b) => a + b, 0)).toBe(
+      newYork.total_plays
+    )
+    expect(newYork.by_hour).not.toEqual(utc.by_hour)
+    expect(newYork.by_weekday).not.toEqual(utc.by_weekday)
+  })
+
   it("lets admins see one person, and members only me or household", async () => {
     const store = memoryStore()
     const admin = sim("demo", { store })

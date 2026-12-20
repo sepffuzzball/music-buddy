@@ -16,6 +16,8 @@ from fastapi.testclient import TestClient
 from seed import (
     ADMIN_PASSWORD,
     ADMIN_USERNAME,
+    LONG_HISTORY_BENCH_DATABASE,
+    LONG_HISTORY_LISTEN_SPAN_SECONDS,
     SeedResult,
     admin_database_url,
     create_bench_database,
@@ -30,6 +32,10 @@ from musicbuddy.providers.plex import FakePlexProvider
 WARMUP_REQUESTS = 3
 MEASURED_REQUESTS = 30
 P95_BUDGET_MS = 350.0
+# Stats cases with a non-UTC tz param use the PERF-01 requirement limit: the
+# UTC-ordered expression index cannot serve local-time buckets, and rollup
+# tables are the follow-up.
+NON_UTC_STATS_BUDGET_MS = 500.0
 BOTH_ROLES = ("admin", "member")
 ADMIN_ONLY = ("admin",)
 
@@ -86,6 +92,39 @@ def bench() -> Iterator[BenchContext]:
             )
     finally:
         drop_bench_database(admin_url)
+
+
+@pytest.fixture(scope="session")
+def long_history_bench() -> Iterator[BenchContext]:
+    admin_url = admin_database_url()
+    url = create_bench_database(admin_url, LONG_HISTORY_BENCH_DATABASE)
+    try:
+        seed = seed_bench(
+            url,
+            listen_span_seconds=LONG_HISTORY_LISTEN_SPAN_SECONDS,
+        )
+        settings = Settings(
+            database_url=url,
+            app_key=TEST_APP_KEY,
+            public_base_url=PUBLIC_BASE_URL,
+            bootstrap_username=ADMIN_USERNAME,
+            bootstrap_password=ADMIN_PASSWORD,
+            plex_admin_ids="111",
+            plex_member_ids="222,333",
+            version="9.9.9",
+            demo_mode=False,
+        )
+        app = create_app(settings, plex_provider=FakePlexProvider())
+        with TestClient(app) as admin_client, TestClient(app) as member_client:
+            admin_client.cookies.set("mb_session", seed.admin_token)
+            member_client.cookies.set("mb_session", seed.member_token)
+            yield BenchContext(
+                admin_client=admin_client,
+                member_client=member_client,
+                seed=seed,
+            )
+    finally:
+        drop_bench_database(admin_url, LONG_HISTORY_BENCH_DATABASE)
 
 
 def _month_bounds() -> tuple[str, str]:
@@ -175,7 +214,23 @@ def _endpoint_cases() -> list[EndpointCase]:
                         (role,),
                     )
                 )
+        for range_ in ("year", "all"):
+            cases.append(
+                EndpointCase(
+                    f"GET /api/stats?scope=household&range={range_}"
+                    "&tz=America/New_York",
+                    f"/api/stats?scope=household&range={range_}"
+                    "&tz=America/New_York",
+                    (role,),
+                )
+            )
     return cases
+
+
+def _p95_budget_ms(path: str) -> float:
+    if "/api/stats" in path and "tz=" in path and "tz=UTC" not in path:
+        return NON_UTC_STATS_BUDGET_MS
+    return P95_BUDGET_MS
 
 
 def _percentile(values: list[float], percentile: float) -> float:
@@ -238,10 +293,44 @@ def test_ui_api_endpoints_p95_under_500ms(bench: BenchContext) -> None:
             f"{result.p50_ms:8.1f} {result.p95_ms:8.1f} {result.max_ms:8.1f}"
         )
 
-    misses = [result for result in results if result.p95_ms >= P95_BUDGET_MS]
-    assert not misses, f"p95 over {P95_BUDGET_MS:.0f} ms: " + "; ".join(
-        f"{result.label} [{result.role}] p95={result.p95_ms:.1f}ms"
-        for result in misses
+    misses = [
+        (result, _p95_budget_ms(result.path))
+        for result in results
+        if result.p95_ms >= _p95_budget_ms(result.path)
+    ]
+    assert not misses, "; ".join(
+        f"{result.label} [{result.role}] p95={result.p95_ms:.1f}ms "
+        f"over {budget:.0f}ms budget"
+        for result, budget in misses
+    )
+
+
+@pytest.mark.perf
+def test_long_history_timezone_stats_p95_under_500ms(
+    long_history_bench: BenchContext,
+) -> None:
+    path = "/api/stats?scope=household&range=all&tz=America/New_York"
+    label = (
+        "GET /api/stats?scope=household&range=all&tz=America/New_York"
+        " (2005-2026 history)"
+    )
+    result = _benchmark_case(
+        long_history_bench.admin_client, path, label, "admin"
+    )
+    print(
+        f"\nSeeded long-history benchmark in"
+        f" {long_history_bench.seed.elapsed_seconds:.1f}s"
+    )
+    print(
+        f"{'Endpoint':<74} {'Role':<7} {'p50 ms':>8} {'p95 ms':>8} {'max ms':>8}"
+    )
+    print(
+        f"{result.label:<74} {result.role:<7} "
+        f"{result.p50_ms:8.1f} {result.p95_ms:8.1f} {result.max_ms:8.1f}"
+    )
+    budget = _p95_budget_ms(path)
+    assert result.p95_ms < budget, (
+        f"{result.label} p95={result.p95_ms:.1f}ms over {budget:.0f}ms budget"
     )
 
 

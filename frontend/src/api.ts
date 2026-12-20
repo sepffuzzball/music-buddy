@@ -473,6 +473,8 @@ export interface StatsQuery {
   /** Only with scope "user" (admins). */
   user_id?: number
   range: StatsRange
+  /** Viewer IANA time zone; defaults to the server setting. */
+  tz?: string
 }
 
 export interface ListeningStats {

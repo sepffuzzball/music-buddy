@@ -90,6 +90,7 @@ for (const theme of ["light", "dark"] as const) {
         "aria-selected",
         "true"
       )
+      await expect(page.getByText(/^Times shown in .+/)).toBeVisible()
       const month = await plays(page)
       expect(month).toBeGreaterThan(0)
 

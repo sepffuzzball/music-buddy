@@ -21,6 +21,7 @@ from sqlalchemy import extract, func, select
 from sqlalchemy.orm import Session
 
 from musicbuddy.api import stats as api_stats
+from musicbuddy.core import settings_store
 from musicbuddy.db.listening import Listen, NowPlaying
 from musicbuddy.db.models import User
 from musicbuddy.db.music import Album, Artist
@@ -1109,6 +1110,200 @@ def test_stats_api_defaults_scopes_and_errors(
     assert forbidden.json()["detail"] == "Admins only"
     member_household = member_client.get("/api/stats?scope=household")
     assert member_household.status_code == 200
+
+
+def test_stats_api_timezone_param_and_default(
+    client: TestClient, app: Any
+) -> None:
+    admin_id, _ = _bootstrap_admin(client)
+    with app.state.session_factory() as db:
+        # Fixed winter date: 2026-01-15 is a Thursday.
+        add_listen(
+            db,
+            user_id=admin_id,
+            listened_at=datetime(2026, 1, 15, 13, 0, tzinfo=UTC),
+            artist="Midday Artist",
+            track="Midday Track",
+        )
+        add_listen(
+            db,
+            user_id=admin_id,
+            listened_at=datetime(2026, 1, 15, 4, 30, tzinfo=UTC),
+            artist="Late Artist",
+            track="Late Track",
+        )
+        db.commit()
+
+    # The default app setting is UTC: both listens land on Thursday.
+    default = client.get("/api/stats?range=all")
+    assert default.status_code == 200, default.text
+    default_body = default.json()
+    assert default_body["by_hour"][13] == 1
+    assert default_body["by_hour"][4] == 1
+    assert sum(default_body["by_hour"]) == 2
+    assert default_body["by_weekday"][3] == 2
+    assert sum(default_body["by_weekday"]) == 2
+
+    utc = client.get("/api/stats?range=all&tz=UTC")
+    assert utc.status_code == 200
+    assert utc.json()["by_hour"] == default_body["by_hour"]
+    assert utc.json()["by_weekday"] == default_body["by_weekday"]
+
+    # America/New_York in January is UTC-5: 13:00 -> 08:00 Thursday, while
+    # 04:30 on Thursday is 23:30 Wednesday (weekday shifts across midnight).
+    new_york = client.get("/api/stats?range=all&tz=America/New_York")
+    assert new_york.status_code == 200, new_york.text
+    new_york_body = new_york.json()
+    assert new_york_body["by_hour"][8] == 1
+    assert new_york_body["by_hour"][23] == 1
+    assert sum(new_york_body["by_hour"]) == 2
+    assert new_york_body["by_weekday"][3] == 1
+    assert new_york_body["by_weekday"][2] == 1
+    assert sum(new_york_body["by_weekday"]) == 2
+
+    for bad_tz in ("Not/AZone", "A" * 65, ""):
+        invalid = client.get(f"/api/stats?range=all&tz={bad_tz}")
+        assert invalid.status_code == 422
+        assert invalid.json() == {"detail": "Unknown time zone."}
+
+    # With no tz param, the server's AppSettings.timezone applies.
+    with app.state.session_factory() as db:
+        settings_store.update(db, {"timezone": "America/New_York"})
+    fallback = client.get("/api/stats?range=all")
+    assert fallback.status_code == 200
+    fallback_body = fallback.json()
+    assert fallback_body["by_hour"][8] == 1
+    assert fallback_body["by_hour"][23] == 1
+    assert fallback_body["by_weekday"][3] == 1
+    assert fallback_body["by_weekday"][2] == 1
+
+    # An explicit tz still overrides the app setting.
+    override = client.get("/api/stats?range=all&tz=UTC")
+    assert override.status_code == 200
+    assert override.json()["by_hour"][13] == 1
+    assert override.json()["by_weekday"][3] == 2
+
+
+def test_non_utc_buckets_match_plain_timezone_conversion(db: Session) -> None:
+    alice = add_user(db, "Alice")
+    # Cover both 2026 DST transitions for New York (Mar 8, Nov 1), the
+    # 30-minute DST transitions for Lord Howe (Apr 5, Oct 4), and ordinary
+    # days. Include minutes off the quarter hour to exercise bucketing.
+    days = [
+        datetime(2026, 3, 7, tzinfo=UTC),
+        datetime(2026, 3, 8, tzinfo=UTC),
+        datetime(2026, 3, 9, tzinfo=UTC),
+        datetime(2026, 4, 4, tzinfo=UTC),
+        datetime(2026, 4, 5, tzinfo=UTC),
+        datetime(2026, 4, 6, tzinfo=UTC),
+        datetime(2026, 6, 15, tzinfo=UTC),
+        datetime(2026, 10, 3, tzinfo=UTC),
+        datetime(2026, 10, 4, tzinfo=UTC),
+        datetime(2026, 10, 5, tzinfo=UTC),
+        datetime(2026, 10, 31, tzinfo=UTC),
+        datetime(2026, 11, 1, tzinfo=UTC),
+        datetime(2026, 11, 2, tzinfo=UTC),
+    ]
+    for day in days:
+        for hour in range(24):
+            for minute in (0, 7, 30, 45):
+                add_listen(
+                    db,
+                    user_id=int(alice.id),
+                    listened_at=day + timedelta(hours=hour, minutes=minute),
+                    artist="Zone Artist",
+                    track="Zone Track",
+                    duration_ms=1_000 + ((hour * 101 + minute * 7) % 240_000),
+                )
+
+    # A 20-year New York history exercising many DST transitions and the
+    # pre-2007 US transition rules, plus monthly samples across the span.
+    for year in range(2005, 2027):
+        for month in range(1, 13):
+            monthly = datetime(year, month, 15, tzinfo=UTC)
+            for hour in (2, 7, 23):
+                add_listen(
+                    db,
+                    user_id=int(alice.id),
+                    listened_at=monthly + timedelta(hours=hour, minutes=13),
+                    artist="Long Zone Artist",
+                    track="Long Zone Track",
+                    duration_ms=2_000 + ((year + month + hour) * 53),
+                )
+        transition_days: list[tuple[int, int]] = []
+        for day in range(8, 15):
+            transition_days.append((3, day))
+        for day in range(1, 8):
+            transition_days.append((11, day))
+        if year <= 2006:
+            for day in range(2, 9):
+                transition_days.append((4, day))
+            for day in range(29, 32):
+                transition_days.append((10, day))
+        for month, day in transition_days:
+            base = datetime(year, month, day, tzinfo=UTC)
+            for hour in (2, 7, 23):
+                add_listen(
+                    db,
+                    user_id=int(alice.id),
+                    listened_at=base + timedelta(hours=hour, minutes=37),
+                    artist="Long Zone Artist",
+                    track="Long Zone Track",
+                    duration_ms=3_000 + ((year + month + day + hour) * 29),
+                )
+
+    def plain_buckets(timezone: str) -> tuple[list[int], list[int], int, int]:
+        local = func.timezone(timezone, Listen.listened_at)
+        hour_expr = extract("hour", local)
+        dow_expr = extract("isodow", local)
+        rows = db.execute(
+            select(
+                hour_expr,
+                dow_expr,
+                func.count(),
+                func.coalesce(
+                    func.sum(func.coalesce(Listen.duration_ms, 0)), 0
+                ),
+            )
+            .where(Listen.listened_at <= NOW)
+            .group_by(hour_expr, dow_expr)
+        ).all()
+        by_hour = [0] * 24
+        by_weekday = [0] * 7
+        total_plays = 0
+        total_ms = 0
+        for hour_raw, dow_raw, plays_raw, ms_raw in rows:
+            plays = int(plays_raw or 0)
+            total_plays += plays
+            total_ms += int(ms_raw or 0)
+            by_hour[int(hour_raw)] += plays
+            by_weekday[int(dow_raw) - 1] += plays
+        return by_hour, by_weekday, total_plays, total_ms
+
+    for timezone in (
+        "America/New_York",
+        "Asia/Kolkata",
+        "Asia/Kathmandu",
+        "Australia/Lord_Howe",
+        "UTC",
+    ):
+        expected_hours, expected_weekdays, expected_plays, expected_ms = (
+            plain_buckets(timezone)
+        )
+        actual = listening_stats.compute_stats(
+            db,
+            user_id=None,
+            household=True,
+            range_="all",
+            timezone=timezone,
+            now=NOW,
+        )
+        assert actual["by_hour"] == expected_hours, timezone
+        assert actual["by_weekday"] == expected_weekdays, timezone
+        assert actual["total_plays"] == expected_plays, timezone
+        assert actual["total_ms"] == expected_ms, timezone
+        assert sum(actual["by_hour"]) == expected_plays, timezone
+        assert sum(actual["by_weekday"]) == expected_plays, timezone
 
 
 def test_recent_and_now_playing_api(client: TestClient, app: Any) -> None:

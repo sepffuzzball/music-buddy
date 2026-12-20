@@ -8,7 +8,18 @@ from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import SmallInteger, case, cast, extract, func, literal_column, select, text
+from sqlalchemy import (
+    BigInteger,
+    SmallInteger,
+    case,
+    cast,
+    extract,
+    func,
+    literal_column,
+    or_,
+    select,
+    text,
+)
 from sqlalchemy.orm import Session, aliased
 
 from musicbuddy.core.fetch import ARTWORK_HOSTS
@@ -59,6 +70,45 @@ def _month_bounds(now: datetime, timezone_name: str) -> tuple[datetime, datetime
     else:
         next_local = start_local.replace(month=start_local.month + 1)
     return start_local.astimezone(UTC), next_local.astimezone(UTC)
+
+
+def _zone_offset_seconds(zone: ZoneInfo, when: datetime) -> int:
+    offset = _as_utc(when).astimezone(zone).utcoffset()
+    return int(offset.total_seconds()) if offset is not None else 0
+
+
+def _offset_intervals(
+    timezone_name: str, start: datetime, end: datetime
+) -> list[tuple[datetime, datetime, int]]:
+    """Split [start, end) into spans with a constant UTC offset in seconds."""
+    zone = ZoneInfo(timezone_name)
+    start = _as_utc(start)
+    end = _as_utc(end)
+    if end <= start:
+        return []
+    intervals: list[tuple[datetime, datetime, int]] = []
+    step = timedelta(days=1)
+    cursor = start
+    segment_start = start
+    offset = _zone_offset_seconds(zone, cursor)
+    while cursor < end:
+        nxt = min(cursor + step, end)
+        nxt_offset = _zone_offset_seconds(zone, nxt)
+        if nxt_offset != offset:
+            # Find the first instant at which the new offset takes effect.
+            lo, hi = cursor, nxt
+            while hi - lo > timedelta(microseconds=1):
+                mid = lo + (hi - lo) // 2
+                if _zone_offset_seconds(zone, mid) == offset:
+                    lo = mid
+                else:
+                    hi = mid
+            intervals.append((segment_start, hi, offset))
+            segment_start = hi
+            offset = nxt_offset
+        cursor = nxt
+    intervals.append((segment_start, end, offset))
+    return intervals
 
 
 def _resolve_artist_ids(db: Session, names: list[str]) -> dict[str, int]:
@@ -331,40 +381,182 @@ def compute_stats(
                 "min_parallel_index_scan_size": "0",
             },
         )
-    if timezone == "UTC":
-        local_time = func.timezone(literal_column("'UTC'"), Listen.listened_at)
-        hour_expr: Any = cast(extract("hour", local_time), SmallInteger)
-        weekday_expr: Any = cast(extract("isodow", local_time), SmallInteger)
-    else:
-        local_time = func.timezone(timezone, Listen.listened_at)
-        hour_expr = extract("hour", local_time)
-        weekday_expr = extract("isodow", local_time)
-    bucket_rows = db.execute(
-        select(
-            hour_expr,
-            weekday_expr,
-            func.count(),
-            func.coalesce(
-                func.sum(func.coalesce(Listen.duration_ms, 0)), 0
-            ),
-        )
-        .where(*filters)
-        .group_by(hour_expr, weekday_expr)
-    ).all()
     by_hour = [0] * 24
     by_weekday = [0] * 7
     total_plays = 0
     total_ms = 0
-    for hour_raw, isodow_raw, plays_raw, ms_raw in bucket_rows:
-        plays = int(plays_raw or 0)
-        total_plays += plays
-        total_ms += int(ms_raw or 0)
-        hour_index = int(hour_raw)
-        if 0 <= hour_index < 24:
-            by_hour[hour_index] += plays
-        weekday_index = int(isodow_raw) - 1
-        if 0 <= weekday_index < 7:
-            by_weekday[weekday_index] += plays
+    if timezone == "UTC":
+        local_time = func.timezone(literal_column("'UTC'"), Listen.listened_at)
+        hour_expr: Any = cast(extract("hour", local_time), SmallInteger)
+        weekday_expr: Any = cast(extract("isodow", local_time), SmallInteger)
+        bucket_rows = db.execute(
+            select(
+                hour_expr,
+                weekday_expr,
+                func.count(),
+                func.coalesce(
+                    func.sum(func.coalesce(Listen.duration_ms, 0)), 0
+                ),
+            )
+            .where(*filters)
+            .group_by(hour_expr, weekday_expr)
+        ).all()
+        for hour_raw, isodow_raw, plays_raw, ms_raw in bucket_rows:
+            plays = int(plays_raw or 0)
+            total_plays += plays
+            total_ms += int(ms_raw or 0)
+            hour_index = int(hour_raw)
+            if 0 <= hour_index < 24:
+                by_hour[hour_index] += plays
+            weekday_index = int(isodow_raw) - 1
+            if 0 <= weekday_index < 7:
+                by_weekday[weekday_index] += plays
+    else:
+        # The UTC expression index orders (hour, weekday) buckets, which a
+        # per-row timezone conversion cannot follow without sorting every
+        # listen. Find the constant-offset spans from ZoneInfo, merge spans
+        # with the same offset, then aggregate UTC (hour, weekday[, quarter-hour
+        # slot]) buckets with one FILTER pair per distinct offset so the index
+        # order still feeds a partial GroupAggregate. Mapping the grouped keys
+        # to local time in Python is exact because every IANA offset is a
+        # multiple of 15 minutes.
+        if since is None:
+            earliest = db.execute(
+                select(func.min(Listen.listened_at)).where(*filters)
+            ).scalar_one()
+            start = _as_utc(earliest) if earliest is not None else None
+        else:
+            start = since
+        intervals = (
+            _offset_intervals(
+                timezone, start, current + timedelta(seconds=1)
+            )
+            if start is not None
+            else []
+        )
+        spans_by_offset: dict[int, list[tuple[datetime, datetime]]] = {}
+        for segment_start, segment_end, offset in intervals:
+            spans_by_offset.setdefault(offset, []).append(
+                (segment_start, segment_end)
+            )
+        if (
+            intervals
+            and len(spans_by_offset) <= 8
+            and len(intervals) <= 200
+            and all(offset % 900 == 0 for offset in spans_by_offset)
+        ):
+            offsets = list(spans_by_offset)
+            quarters_needed = any(
+                offset % 3600 != 0 for offset in offsets
+            )
+            utc_local = func.timezone(
+                literal_column("'UTC'"), Listen.listened_at
+            )
+            utc_hour = cast(extract("hour", utc_local), SmallInteger)
+            utc_dow = cast(extract("isodow", utc_local), SmallInteger)
+            group_cols: list[Any] = [utc_hour, utc_dow]
+            if quarters_needed:
+                group_cols.append(
+                    cast(
+                        (
+                            cast(extract("epoch", Listen.listened_at), BigInteger)
+                            // 900
+                        )
+                        % 4,
+                        SmallInteger,
+                    )
+                )
+            select_cols: list[Any] = list(group_cols)
+            for offset in offsets:
+                span_conds = [
+                    (Listen.listened_at >= span_start)
+                    & (Listen.listened_at < span_end)
+                    for span_start, span_end in spans_by_offset[offset]
+                ]
+                cond = (
+                    span_conds[0]
+                    if len(span_conds) == 1
+                    else or_(*span_conds)
+                )
+                select_cols.append(func.count().filter(cond))
+                select_cols.append(
+                    func.coalesce(
+                        func.sum(func.coalesce(Listen.duration_ms, 0)).filter(
+                            cond
+                        ),
+                        0,
+                    )
+                )
+            rows = db.execute(
+                select(*select_cols)
+                .where(*filters)
+                .group_by(*group_cols)
+            ).all()
+            for row in rows:
+                hour_index = int(row[0] or 0)
+                weekday_index = int(row[1] or 0) - 1
+                slot_index = int(row[2] or 0) if quarters_needed else 0
+                if not (0 <= hour_index < 24 and 0 <= weekday_index < 7):
+                    continue
+                field = 3 if quarters_needed else 2
+                for offset in offsets:
+                    plays = int(row[field] or 0)
+                    total_plays += plays
+                    total_ms += int(row[field + 1] or 0)
+                    field += 2
+                    if plays == 0:
+                        continue
+                    if quarters_needed:
+                        local_q = (
+                            ((weekday_index * 24 + hour_index) * 4 + slot_index)
+                            + offset // 900
+                        ) % (7 * 96)
+                        by_weekday[local_q // 96] += plays
+                        by_hour[(local_q % 96) // 4] += plays
+                    else:
+                        local_h = (
+                            weekday_index * 24
+                            + hour_index
+                            + offset // 3600
+                        ) % (7 * 24)
+                        by_weekday[local_h // 24] += plays
+                        by_hour[local_h % 24] += plays
+        else:
+            # Historical zones with sub-15-minute offsets, too many offset
+            # changes, or ranges with no listens: fall back to the plain
+            # per-row timezone conversion.
+            hashagg_before = str(
+                db.execute(
+                    text("SELECT current_setting('enable_hashagg')")
+                ).scalar_one()
+            )
+            _set_local_settings(db, {"enable_hashagg": "on"})
+            local_time = func.timezone(timezone, Listen.listened_at)
+            hour_expr = extract("hour", local_time)
+            weekday_expr = extract("isodow", local_time)
+            bucket_rows = db.execute(
+                select(
+                    hour_expr,
+                    weekday_expr,
+                    func.count(),
+                    func.coalesce(
+                        func.sum(func.coalesce(Listen.duration_ms, 0)), 0
+                    ),
+                )
+                .where(*filters)
+                .group_by(hour_expr, weekday_expr)
+            ).all()
+            _set_local_settings(db, {"enable_hashagg": hashagg_before})
+            for hour_raw, isodow_raw, plays_raw, ms_raw in bucket_rows:
+                plays = int(plays_raw or 0)
+                total_plays += plays
+                total_ms += int(ms_raw or 0)
+                hour_index = int(hour_raw)
+                if 0 <= hour_index < 24:
+                    by_hour[hour_index] += plays
+                weekday_index = int(isodow_raw) - 1
+                if 0 <= weekday_index < 7:
+                    by_weekday[weekday_index] += plays
 
     # New artists: aggregate the current-month plays first (materialized CTE)
     # so the anti-join runs once per artist rather than once per listen. This is

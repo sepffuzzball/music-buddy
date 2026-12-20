@@ -70,6 +70,7 @@ from musicbuddy.pipeline.audio import (
 from musicbuddy.pipeline.rules import pick_version, track_path
 from musicbuddy.providers.musicbrainz import (
     MusicBrainzProvider,
+    MusicBrainzProviderError,
     RecordingMatch,
 )
 from musicbuddy.providers.musicbrainz import provider_for as musicbrainz_provider_for
@@ -882,17 +883,74 @@ def _find_album(db: Session, artist_id: int, title: str) -> Album | None:
     )
 
 
+_IMPORT_MB_FAILURE_LIMIT = 5
+
+
+class _ImportMusicBrainzState:
+    """Track MusicBrainz availability and deferred lookups for one import run."""
+
+    def __init__(self) -> None:
+        self.consecutive_failures = 0
+        self.circuit_open = False
+        self.deferred_tracks: set[str] = set()
+
+    def record_success(self) -> None:
+        self.consecutive_failures = 0
+
+    def record_failure(self) -> None:
+        self.consecutive_failures += 1
+        if self.consecutive_failures >= _IMPORT_MB_FAILURE_LIMIT:
+            self.circuit_open = True
+
+
+def _lookup_import_release(
+    album: Album,
+    parsed: ParsedTrackFile,
+    provider: MusicBrainzProvider,
+    state: _ImportMusicBrainzState,
+) -> bool:
+    """Look up the album release MBID by barcode.
+
+    Returns True when the lookup is deferred because MusicBrainz is unavailable.
+    """
+    if album.mbid is not None or not parsed.barcode:
+        return False
+    if state.circuit_open:
+        return True
+    try:
+        release_mbid = provider.lookup_release_by_barcode(parsed.barcode)
+    except MusicBrainzProviderError:
+        state.record_failure()
+        return True
+    state.record_success()
+    if release_mbid:
+        album.mbid = release_mbid
+    return False
+
+
 def _match_track_import(
-    parsed: ParsedTrackFile, provider: MusicBrainzProvider
+    parsed: ParsedTrackFile,
+    provider: MusicBrainzProvider,
+    state: _ImportMusicBrainzState | None = None,
 ) -> tuple[str | None, float, str, bool]:
     if parsed.recording_mbid:
         return parsed.recording_mbid, CONFIDENCE_TAG, "tag", False
-    match: RecordingMatch = provider.match_recording(
-        isrc=parsed.isrc,
-        title=parsed.title,
-        artist=parsed.artist,
-        duration=parsed.duration,
-    )
+    if state is not None and state.circuit_open:
+        return None, 0.0, "deferred", True
+    try:
+        match: RecordingMatch = provider.match_recording(
+            isrc=parsed.isrc,
+            title=parsed.title,
+            artist=parsed.artist,
+            duration=parsed.duration,
+        )
+    except MusicBrainzProviderError:
+        if state is None:
+            raise
+        state.record_failure()
+        return None, 0.0, "deferred", True
+    if state is not None:
+        state.record_success()
     if match.mbid:
         if match.matched_by == "isrc":
             confidence = CONFIDENCE_ISRC
@@ -911,8 +969,11 @@ def _upsert_import_track(
     artist: Artist,
     album: Album,
     provider: MusicBrainzProvider,
+    state: _ImportMusicBrainzState | None = None,
 ) -> Track:
-    mbid, confidence, match_source, needs_review = _match_track_import(parsed, provider)
+    mbid, confidence, match_source, needs_review = _match_track_import(
+        parsed, provider, state
+    )
     existing = db.scalar(select(Track).where(Track.path == parsed.relative.as_posix()))
     extra: dict[str, Any] = dict(existing.extra or {}) if existing is not None else {}
     extra.update(
@@ -928,6 +989,12 @@ def _upsert_import_track(
             "needs_review": needs_review,
         }
     )
+    if match_source == "deferred":
+        extra["mb_lookup"] = "deferred"
+        if state is not None:
+            state.deferred_tracks.add(parsed.relative.as_posix())
+    else:
+        extra.pop("mb_lookup", None)
     if existing is None:
         track = Track(
             album_id=album.id,
@@ -1012,6 +1079,7 @@ def _handle_import(db: Session, job: Job, settings: Settings) -> None:
         return
 
     provider = musicbrainz_provider_for(db, settings)
+    mb_state = _ImportMusicBrainzState()
     artist_cache: dict[str, Artist] = {}
     album_cache: dict[tuple[int, str], Album] = {}
     album_objects: dict[int, Album] = {}
@@ -1056,10 +1124,7 @@ def _handle_import(db: Session, job: Job, settings: Settings) -> None:
                     album_cache[album_key] = album
                 if parsed.album_mbid and not album.mbid:
                     album.mbid = parsed.album_mbid
-                if album.mbid is None and parsed.barcode:
-                    release_mbid = provider.lookup_release_by_barcode(parsed.barcode)
-                    if release_mbid:
-                        album.mbid = release_mbid
+                album_deferred = _lookup_import_release(album, parsed, provider, mb_state)
                 if parsed.release_date is not None and album.release_date is None:
                     album.release_date = parsed.release_date
                 album.kind = parsed.kind or album.kind
@@ -1076,6 +1141,10 @@ def _handle_import(db: Session, job: Job, settings: Settings) -> None:
                         "kind": parsed.kind,
                     }
                 )
+                if album_deferred:
+                    album_extra["mb_lookup"] = "deferred"
+                else:
+                    album_extra.pop("mb_lookup", None)
                 if not album_extra.get("quality"):
                     album_extra["quality"] = _quality_label(parsed.quality)
                 album.extra = album_extra
@@ -1086,13 +1155,20 @@ def _handle_import(db: Session, job: Job, settings: Settings) -> None:
                 )
                 album_audio.setdefault(album_identifier, []).append(path)
 
-                _upsert_import_track(db, parsed, artist, album, provider)
+                _upsert_import_track(db, parsed, artist, album, provider, mb_state)
 
             job.progress = int(index * 100 / total)
             db.commit()
             if _refresh_paused(db, job):
                 db.commit()
                 return
+        if mb_state.deferred_tracks:
+            _record_warning(
+                job,
+                "MusicBrainz was unavailable; "
+                f"{len(mb_state.deferred_tracks)} tracks were imported without "
+                "MusicBrainz IDs. Run the import again later to fill them in.",
+            )
         _update_import_artwork(
             album_objects, album_dirs, album_audio, sidecar_index, root_resolved
         )

@@ -3,13 +3,16 @@
 The provider uses ISRC and name/duration lookups to resolve recording MBIDs and
 barcode lookups to resolve release MBIDs (INT-13, INT-15). Responses are cached
 in PostgreSQL so the web and worker processes share the cache. Outbound
-requests are spaced to at most one per second across processes with a
-PostgreSQL advisory lock.
+requests are spaced across processes with the shared per-host token bucket.
+Transient MusicBrainz failures (429/502/503/504 and timeouts/connect errors)
+are retried with backoff before raising.
 """
 
 from __future__ import annotations
 
 import json
+import math
+import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -24,10 +27,13 @@ from sqlalchemy.orm import Session
 from musicbuddy.core import limiter, settings_store
 from musicbuddy.core.config import Settings
 
-MUSICBRAINZ_RATE_LOCK_KEY = 727276
-MUSICBRAINZ_MIN_INTERVAL_SECONDS = 1.0
 MUSICBRAINZ_DURATION_TOLERANCE_SECONDS = 5.0
-PROJECT_URL = "https://github.com/sepffuzzball/musicbuddy"
+PROJECT_URL = "https://github.com/sepffuzzball/music-buddy"
+_RETRY_STATUS_CODES = frozenset({429, 502, 503, 504})
+_MAX_ATTEMPTS = 5
+_RETRY_BACKOFF_SECONDS = (2.0, 4.0, 8.0, 16.0)
+_MAX_RETRY_AFTER_SECONDS = 60.0
+_MAX_RETRY_JITTER_SECONDS = 0.5
 
 
 class MusicBrainzProviderError(RuntimeError):
@@ -70,6 +76,19 @@ class MusicBrainzProvider(Protocol):
 def user_agent(version: str) -> str:
     """Descriptive User-Agent required by MusicBrainz (INT-15)."""
     return f"MusicBuddy/{version} ( {PROJECT_URL} )"
+
+
+def _retry_after_seconds(response: httpx.Response) -> float | None:
+    raw = response.headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return min(max(value, 0.0), _MAX_RETRY_AFTER_SECONDS)
 
 
 def _parse_float(value: Any) -> float | None:
@@ -274,29 +293,54 @@ class MusicBrainzClient:
             now=clock,
         )
 
+    def _sleep_before_retry(self, attempt: int, response: httpx.Response | None) -> None:
+        retry_after = _retry_after_seconds(response) if response is not None else None
+        if retry_after is not None:
+            delay = retry_after
+        else:
+            delay = _RETRY_BACKOFF_SECONDS[attempt - 1]
+        self._sleep(delay + random.uniform(0.0, _MAX_RETRY_JITTER_SECONDS))
+
     def _get_json(self, cache_key: str, path: str, params: dict[str, str]) -> Any:
         cached = self._cache_get(cache_key)
         if cached is not None:
             return cached
-        self._acquire_rate_slot()
         url = f"{self._base_url}{path}"
-        try:
-            response = self._client.get(url, params=params, headers=self._headers)
-        except httpx.HTTPError:
-            raise MusicBrainzProviderError("MusicBrainz request failed") from None
-        if response.status_code == 404:
-            payload: Any = {}
-        elif response.status_code < 200 or response.status_code >= 300:
-            raise MusicBrainzProviderError(
-                f"MusicBrainz request failed with status {response.status_code}"
-            )
-        else:
+        last_failure = "request failed"
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            self._acquire_rate_slot()
             try:
-                payload = response.json()
-            except ValueError:
-                raise MusicBrainzProviderError("Invalid MusicBrainz response") from None
-        self._cache_set(cache_key, payload)
-        return payload
+                response = self._client.get(url, params=params, headers=self._headers)
+            except (httpx.TimeoutException, httpx.ConnectError):
+                last_failure = "timeout or connect error"
+                if attempt < _MAX_ATTEMPTS:
+                    self._sleep_before_retry(attempt, None)
+                    continue
+                break
+            except httpx.HTTPError:
+                raise MusicBrainzProviderError("MusicBrainz request failed") from None
+            if response.status_code in _RETRY_STATUS_CODES:
+                last_failure = f"status {response.status_code}"
+                if attempt < _MAX_ATTEMPTS:
+                    self._sleep_before_retry(attempt, response)
+                    continue
+                break
+            if response.status_code == 404:
+                payload: Any = {}
+            elif response.status_code < 200 or response.status_code >= 300:
+                raise MusicBrainzProviderError(
+                    f"MusicBrainz request failed with status {response.status_code}"
+                )
+            else:
+                try:
+                    payload = response.json()
+                except ValueError:
+                    raise MusicBrainzProviderError("Invalid MusicBrainz response") from None
+            self._cache_set(cache_key, payload)
+            return payload
+        raise MusicBrainzProviderError(
+            f"MusicBrainz request failed with {last_failure} after {_MAX_ATTEMPTS} attempts"
+        )
 
     @staticmethod
     def _escape(query_term: str) -> str:

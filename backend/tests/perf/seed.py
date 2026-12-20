@@ -17,6 +17,12 @@ from musicbuddy.core.security import generate_token, hash_password, hash_token
 from musicbuddy.db.session import run_migrations
 
 BENCH_DATABASE = "musicbuddy_test_bench"
+LONG_HISTORY_BENCH_DATABASE = "musicbuddy_test_bench_long"
+DEFAULT_LISTEN_SPAN_SECONDS = 63_072_000
+# About 21 years back from late 2026: listens reach 2005.
+LONG_HISTORY_LISTEN_SPAN_SECONDS = 693_100_800
+# Index of the listens INSERT statement within _SEED_SQL; it takes the span.
+_LISTENS_SQL_INDEX = 5
 DEFAULT_ADMIN_DATABASE_URL = "postgresql://localhost/postgres"
 
 ADMIN_USERNAME = "boss"
@@ -59,30 +65,34 @@ def admin_database_url() -> str:
     return DEFAULT_ADMIN_DATABASE_URL
 
 
-def create_bench_database(admin_url: str | None = None) -> str:
+def create_bench_database(
+    admin_url: str | None = None, dbname: str = BENCH_DATABASE
+) -> str:
     url = admin_url or admin_database_url()
-    _validate_test_db_name(BENCH_DATABASE, "Benchmark database")
+    _validate_test_db_name(dbname, "Benchmark database")
     with psycopg.connect(url, autocommit=True) as conn:
         conn.execute(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
             "WHERE datname = %s AND pid <> pg_backend_pid()",
-            (BENCH_DATABASE,),
+            (dbname,),
         )
-        conn.execute(f'DROP DATABASE IF EXISTS "{BENCH_DATABASE}"')
-        conn.execute(f'CREATE DATABASE "{BENCH_DATABASE}"')
-    return _url_with_db(url, BENCH_DATABASE)
+        conn.execute(f'DROP DATABASE IF EXISTS "{dbname}"')
+        conn.execute(f'CREATE DATABASE "{dbname}"')
+    return _url_with_db(url, dbname)
 
 
-def drop_bench_database(admin_url: str | None = None) -> None:
+def drop_bench_database(
+    admin_url: str | None = None, dbname: str = BENCH_DATABASE
+) -> None:
     url = admin_url or admin_database_url()
-    _validate_test_db_name(BENCH_DATABASE, "Benchmark database")
+    _validate_test_db_name(dbname, "Benchmark database")
     with psycopg.connect(url, autocommit=True) as conn:
         conn.execute(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
             "WHERE datname = %s AND pid <> pg_backend_pid()",
-            (BENCH_DATABASE,),
+            (dbname,),
         )
-        conn.execute(f'DROP DATABASE IF EXISTS "{BENCH_DATABASE}"')
+        conn.execute(f'DROP DATABASE IF EXISTS "{dbname}"')
 
 
 _SEED_SQL = (
@@ -200,7 +210,7 @@ _SEED_SQL = (
         b.id,
         CASE WHEN b.id % 20 = 0 THEN NULL ELSE 1 + (b.id % 3) END,
         CASE WHEN b.id % 20 = 0 THEN 900 ELSE NULL END,
-        now() - (((b.id::bigint * 7919) % 63072000) * interval '1 second'),
+        now() - (((b.id::bigint * 7919) % __LISTEN_SPAN_SECONDS__) * interval '1 second'),
         NULL,
         180000 + (b.id % 60000),
         180000 + (b.id % 60000),
@@ -471,7 +481,10 @@ def _sync_sequences(conn: psycopg.Connection[object]) -> None:
         )
 
 
-def seed_bench(database_url: str) -> SeedResult:
+def seed_bench(
+    database_url: str,
+    listen_span_seconds: int = DEFAULT_LISTEN_SPAN_SECONDS,
+) -> SeedResult:
     """Run migrations, seed the benchmark dataset and return session tokens."""
     run_migrations(database_url)
 
@@ -483,8 +496,15 @@ def seed_bench(database_url: str) -> SeedResult:
     with psycopg.connect(database_url) as conn:
         conn.execute("SET synchronous_commit = off")
         conn.execute(_SEED_SQL[0], (ADMIN_USERNAME, password_hash))
-        for statement in _SEED_SQL[1:]:
-            conn.execute(statement)
+        for index, statement in enumerate(_SEED_SQL[1:], start=1):
+            if index == _LISTENS_SQL_INDEX:
+                conn.execute(
+                    statement.replace(
+                        "__LISTEN_SPAN_SECONDS__", str(listen_span_seconds)
+                    )
+                )
+            else:
+                conn.execute(statement)
         conn.execute(
             "INSERT INTO sessions (user_id, token_hash, created_at, last_seen_at, expires_at) "
             "VALUES (1, %s, now(), now(), now() + interval '30 days'), "
