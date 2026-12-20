@@ -225,7 +225,7 @@ for local testing; only the final live acceptance remains.
   - 7 themes (10 values) with contrast tests.
   - Settings > Advanced (Metadata, Library maintenance, Discovery tuning).
   - Migrations `0013_m5`, `0014_m5_perf`, `0015_m5_stats` (concurrent index
-    builds, invalid-index cleanup) and `0016_m5_verify`.
+    builds, invalid-index cleanup), `0016_m5_verify` and `0017_plex_login`.
   - A session-level migration advisory lock with `MIGRATION_LOCK_TIMEOUT_S`.
   - PERF-01 benchmark at 100k tracks / 1M listens: all page endpoints p95 < 500
     ms, all stats p95 <= 310 ms (budget lowered to 350 ms).

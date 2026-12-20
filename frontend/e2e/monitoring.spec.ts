@@ -276,6 +276,10 @@ test("a weekly quota shows a toast", async ({ page }) => {
   const dialog = page.getByRole("dialog", { name: "Search TIDAL" })
   await dialog.getByRole("searchbox", { name: "Search TIDAL" }).fill("jungle")
   await dialog.getByRole("button", { name: "Monitor Jungle" }).click()
+  await page
+    .getByRole("dialog", { name: "Add Jungle" })
+    .getByRole("button", { name: "Add artist" })
+    .click()
   await expect(page.getByText(/Weekly artist quota reached/)).toBeVisible()
 })
 

@@ -24,9 +24,11 @@ import type {
   LibraryArtist,
   LibraryListing,
   Limits,
+  LoginAccess,
   ProviderLimit,
   ReleaseType as ApiReleaseType,
   ReviewEntry,
+  ReviewFile,
   Schedule,
   ServerSettings,
   Session,
@@ -648,7 +650,14 @@ export interface LibrarySimState {
   settings: ServerSettings
   /** Calendar feed token per user id; null once revoked or never made. */
   feeds: Record<string, string | null>
-  members: Record<string, Required<UserPatch>>
+  members: Record<string, Required<Omit<UserPatch, "plex_login_granted">>>
+  /**
+   * Admin sign-in grants for Plex listening profiles, by user id. Missing
+   * means the household default; optional so older saved state still loads.
+   */
+  loginGrants?: Record<string, boolean>
+  /** Disabled people by user id; login changes for them answer 409. */
+  disabledUsers?: Record<string, boolean>
   /** What each member added this week: artist add times and GB queued. */
   usage: Record<string, { artists: string[]; gb: number }>
   providers: ProviderLimit[]
@@ -684,7 +693,12 @@ const SEED_OWNER = 1
  * A job plus who asked for it (members only see their own, as on a server)
  * and, once it has any, its attempt history for GET /api/jobs/{id}/runs.
  */
-export type SimJob = Job & { user_id?: number; runs?: JobRun[] }
+export type SimJob = Job & {
+  user_id?: number
+  runs?: JobRun[]
+  /** Runs before the latest manual retry; attempts restart after them. */
+  retry_base?: number
+}
 
 interface CatalogEntry extends CatalogAlbum {
   tracks: number
@@ -1097,6 +1111,32 @@ function demoLibraryState(now = Date.now()): LibrarySimState {
     status: "running",
     progress: 40,
     created_at: iso(0.05, now),
+    started_at: iso(0.03, now),
+    // Failed twice, then retried: the server's attempt count starts over
+    // at 1 for the running try.
+    attempts: 1,
+    warnings: [
+      "MusicBrainz answered 503 for Fleetwood Mac; retried after 30 s.",
+      "Daft Punk has 4 releases TIDAL doesn't carry; they stay wanted.",
+      "Crumb's discography changed since the last sync (2 new singles), so the release calendar was rebuilt from scratch.",
+    ],
+    retry_base: 2,
+    runs: [
+      {
+        attempt: 1,
+        status: "failed",
+        error: "MusicBrainz returned HTTP 503 (service unavailable).",
+        started_at: iso(0.05, now),
+        finished_at: iso(0.05, now),
+      },
+      {
+        attempt: 2,
+        status: "failed",
+        error: "MusicBrainz returned HTTP 503 again; giving up for now.",
+        started_at: iso(0.045, now),
+        finished_at: iso(0.04, now),
+      },
+    ],
   })
   addJob(state, {
     kind: "recycle_purge",
@@ -1374,6 +1414,15 @@ function seedMonitoring(state: LibrarySimState, now: number) {
 }
 
 const WEEK_MS = 7 * 24 * 3_600_000
+
+/** Plex profiles flip between profile and granted; the rest are fixed. */
+function loginAccess(state: LibrarySimState, user: User): LoginAccess {
+  const base = user.login_access ?? "profile"
+  if (base !== "profile" && base !== "granted") return base
+  const granted = state.loginGrants?.[String(user.id)]
+  if (granted === undefined) return base
+  return granted ? "granted" : "profile"
+}
 
 function memberPrefs(state: LibrarySimState, userId: number) {
   return (
@@ -2050,6 +2099,8 @@ function handleMonitoring(
         }
         state.artists.push(artist)
       }
+      // A same-name library artist linked on request gets its TIDAL id now.
+      if (t.tidal_id !== null) artist.tidal_id ??= t.tidal_id
       artist.monitored = true
       if (t.policy) artist.policy = t.policy
       if (t.release_types?.length) artist.release_types = [...t.release_types]
@@ -2076,7 +2127,11 @@ function handleMonitoring(
   if (route === "GET /api/users") {
     return {
       status: 200,
-      body: ctx.users.map((u) => ({ ...u, ...memberPrefs(state, u.id) })),
+      body: ctx.users.map((u) => ({
+        ...u,
+        ...memberPrefs(state, u.id),
+        login_access: loginAccess(state, u),
+      })),
     }
   }
   if ((m = route.match(/^PATCH \/api\/users\/(\d+)$/))) {
@@ -2085,6 +2140,16 @@ function handleMonitoring(
     if (!user) throw new SimError(404, "User not found")
     const issues: Issue[] = []
     const prefs = { ...memberPrefs(state, id) }
+    let grant: boolean | undefined
+    if ("plex_login_granted" in body) {
+      if (typeof body.plex_login_granted !== "boolean") {
+        issues.push({
+          loc: ["body", "plex_login_granted"],
+          msg: "Must be true or false",
+          type: "value_error",
+        })
+      } else grant = body.plex_login_granted
+    }
     if ("needs_approval" in body) {
       if (typeof body.needs_approval !== "boolean") {
         issues.push({
@@ -2113,8 +2178,32 @@ function handleMonitoring(
       } else prefs[key] = v
     }
     if (issues.length) throw new SimValidation(issues)
+    if (grant !== undefined) {
+      const access = loginAccess(state, user)
+      if (access === "configured") {
+        throw new SimError(
+          409,
+          `${user.name}'s sign-in is set by PLEX_ADMIN_IDS or PLEX_MEMBER_IDS; change it there.`
+        )
+      }
+      if (access === "bootstrap") {
+        throw new SimError(409, "The bootstrap admin's sign-in can't change.")
+      }
+      if (state.disabledUsers?.[String(id)]) {
+        throw new SimError(
+          409,
+          `${user.name} is disabled; enable them before changing sign-in.`
+        )
+      }
+      // Revoking keeps history, profile and recommendations; the real
+      // server also signs them out and forgets their Plex token.
+      ;(state.loginGrants ??= {})[String(id)] = grant
+    }
     state.members[String(id)] = prefs
-    return { status: 200, body: { ...user, ...prefs } }
+    return {
+      status: 200,
+      body: { ...user, ...prefs, login_access: loginAccess(state, user) },
+    }
   }
 
   return null
@@ -2162,7 +2251,7 @@ export function jobRuns(job: SimJob): JobRun[] {
       ? [
           ...job.runs,
           {
-            attempt: job.runs.length + 1,
+            attempt: job.runs.length - (job.retry_base ?? 0) + 1,
             status: "running",
             error: null,
             started_at: job.started_at ?? job.created_at,
@@ -2212,6 +2301,20 @@ function requireLinked(state: LibrarySimState) {
   }
 }
 
+/**
+ * Where a review track's file sits, relative to the library root, and an
+ * opaque fingerprint of it. Derived, so sessions saved before it still work.
+ */
+export function reviewFileOf(item: ReviewEntry): ReviewFile {
+  const part = (s: string) => s.replace(/[/\\]/g, "_")
+  const path = `${part(item.artist)}/${part(item.album)}/${part(item.title)}.flac`
+  let hash = 0x811c9dc5
+  for (const ch of `${item.id}:${path}`) {
+    hash = Math.imul(hash ^ ch.charCodeAt(0), 0x01000193) >>> 0
+  }
+  return { path, version: `demo-${hash.toString(16)}` }
+}
+
 /** Who is calling: the fake mimics the backend's admin-only routes. */
 export type SimRole = "admin" | "member"
 
@@ -2227,6 +2330,8 @@ function isAdminOnly(
   ) {
     return true
   }
+  // Review files (paths on disk) are admin only, reads included.
+  if (pathname.startsWith("/api/library/review/")) return true
   if (method === "GET") return false
   return (
     pathname === "/api/library/import" ||
@@ -2255,7 +2360,7 @@ function handleLibrary(
   body: Record<string, unknown>,
   role?: SimRole,
   userId?: number,
-  ctx: SimContext = { users: demoUsers, origin: "http://localhost" }
+  ctx: SimContext = { users: demoHousehold, origin: "http://localhost" }
 ): { status: number; body?: unknown } {
   const url = new URL(path, "http://sim.local")
   const route = `${method} ${url.pathname}`
@@ -2387,12 +2492,90 @@ function handleLibrary(
     state.review = state.review.filter((r) => r.id !== id)
     return { status: 200, body: { id } }
   }
+  if ((m = route.match(/^POST \/api\/library\/review\/(\d+)\/ignore$/))) {
+    const id = Number(m[1])
+    if (!state.review.some((r) => r.id === id)) {
+      throw new SimError(404, "Review item not found")
+    }
+    // The file stays put; it just isn't flagged again.
+    state.review = state.review.filter((r) => r.id !== id)
+    return { status: 200, body: { id } }
+  }
+  if ((m = route.match(/^GET \/api\/library\/review\/(\d+)\/file$/))) {
+    const item = state.review.find((r) => r.id === Number(m![1]))
+    if (!item) throw new SimError(404, "Review item not found")
+    return { status: 200, body: reviewFileOf(item) }
+  }
+  if ((m = route.match(/^POST \/api\/library\/review\/(\d+)\/recycle$/))) {
+    const id = Number(m[1])
+    const item = state.review.find((r) => r.id === id)
+    if (!item) throw new SimError(404, "Review item not found")
+    if (typeof body.path !== "string" || typeof body.version !== "string") {
+      throw new SimError(422, "path and version are required")
+    }
+    const file = reviewFileOf(item)
+    if (body.path !== file.path || body.version !== file.version) {
+      throw new SimError(
+        409,
+        "The file changed since you opened it. Check it again before recycling."
+      )
+    }
+    state.review = state.review.filter((r) => r.id !== id)
+    return { status: 200, body: { id } }
+  }
   if (route === "POST /api/library/artists") {
     const tidalId = typeof body.tidal_id === "string" ? body.tidal_id : ""
     const name = typeof body.name === "string" ? body.name.trim() : ""
     if (!tidalId || !name)
       throw new SimError(422, "tidal_id and name are required")
+    const issues: Issue[] = []
+    if ("policy" in body && !POLICIES.includes(String(body.policy))) {
+      issues.push({
+        loc: ["body", "policy"],
+        msg: "Unknown policy",
+        type: "value_error",
+      })
+    }
+    const types = body.release_types
+    if ("release_types" in body) {
+      if (
+        !Array.isArray(types) ||
+        types.some((t) => !TYPES.includes(String(t)))
+      ) {
+        issues.push({
+          loc: ["body", "release_types"],
+          msg: "Unknown release type",
+          type: "value_error",
+        })
+      } else if (types.length === 0) {
+        issues.push({
+          loc: ["body", "release_types"],
+          msg: "Pick at least one release type",
+          type: "value_error",
+        })
+      }
+    }
+    if (issues.length) throw new SimValidation(issues)
+    const policy = typeof body.policy === "string" ? body.policy : undefined
+    const releaseTypes = Array.isArray(types)
+      ? [...new Set(types as ApiReleaseType[])]
+      : undefined
     let artist = state.artists.find((a) => a.tidal_id === tidalId)
+    if (!artist) {
+      // Link a library artist of the same name that has no TIDAL id yet
+      // (e.g. from an import) rather than adding a second one.
+      const lower = name.toLowerCase()
+      const sameName = state.artists.filter(
+        (a) => a.tidal_id === null && a.name.toLowerCase() === lower
+      )
+      if (sameName.length > 1) {
+        throw new SimError(
+          409,
+          `${sameName.length} library artists are called ${name}. Monitor the right one from the Library's Artists tab instead.`
+        )
+      }
+      artist = sameName[0]
+    }
     if (artist?.monitored) {
       throw new SimError(409, `${artist.name} is already monitored`)
     }
@@ -2400,7 +2583,10 @@ function handleLibrary(
     if (needsApproval(state, role, userId)) {
       if (
         state.approvals.some(
-          (a) => a.target.type === "artist" && a.target.tidal_id === tidalId
+          (a) =>
+            a.target.type === "artist" &&
+            (a.target.tidal_id === tidalId ||
+              (artist !== undefined && a.target.artist_id === artist.id))
         )
       ) {
         throw new SimError(409, `${name} is already waiting for approval`)
@@ -2411,7 +2597,14 @@ function handleLibrary(
         title: name,
         user: { id: userId!, name: userName(ctx.users, userId!) },
         created_at: new Date().toISOString(),
-        target: { type: "artist", tidal_id: tidalId, name },
+        target: {
+          type: "artist",
+          tidal_id: tidalId,
+          name,
+          artist_id: artist?.id,
+          policy,
+          release_types: releaseTypes,
+        },
       }
       state.approvals.push(approval)
       notify(state, ADMIN_IDS, {
@@ -2427,8 +2620,7 @@ function handleLibrary(
     if (role === "member" && userId !== undefined) {
       memberUsage(state, userId).artists.push(new Date().toISOString())
     }
-    if (artist) artist.monitored = true
-    else {
+    if (!artist) {
       artist = {
         id: state.nextId++,
         name,
@@ -2439,6 +2631,10 @@ function handleLibrary(
       }
       state.artists.push(artist)
     }
+    artist.tidal_id ??= tidalId
+    artist.monitored = true
+    if (policy) artist.policy = policy
+    if (releaseTypes) artist.release_types = releaseTypes
     // Monitoring fills the wanted list from the artist's TIDAL catalog.
     fillWanted(state, artist)
     return { status: 201, body: { id: artist.id } }
@@ -2513,24 +2709,47 @@ function handleLibrary(
       role === "member" && userId !== undefined
         ? state.jobs.filter((j) => (j.user_id ?? SEED_OWNER) === userId)
         : state.jobs
+    // Optional paging and an exact type filter; without them, every job.
+    const kind = url.searchParams.get("kind") ?? ""
+    const rawLimit = url.searchParams.get("limit")
+    const rawOffset = url.searchParams.get("offset")
+    const limit = rawLimit === null ? null : Number(rawLimit)
+    const offset = rawOffset === null ? 0 : Number(rawOffset)
+    if (
+      limit !== null &&
+      !(Number.isInteger(limit) && limit >= 1 && limit <= 100)
+    ) {
+      throw new SimError(422, "limit must be between 1 and 100")
+    }
+    if (!(Number.isInteger(offset) && offset >= 0)) {
+      throw new SimError(422, "offset must be 0 or more")
+    }
+    const matching = visible
+      .filter((j) => !kind || j.kind === kind)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id)
+    const page =
+      limit === null
+        ? matching.slice(offset)
+        : matching.slice(offset, offset + limit)
     const listing: JobsListing = {
-      jobs: visible
-        .map((job): Job => {
-          const out: SimJob = {
-            ...job,
-            started_at:
-              job.started_at ??
-              (NEVER_STARTED.has(job.status) ? null : job.created_at),
-            attempts: job.attempts ?? (NEVER_STARTED.has(job.status) ? 0 : 1),
-            priority: job.priority ?? (job.kind === "download" ? 5 : 3),
-            warnings: job.warnings ?? [],
-            next_run: job.next_run ?? null,
-          }
-          delete out.user_id
-          delete out.runs
-          return out
-        })
-        .sort((a, b) => b.created_at.localeCompare(a.created_at)),
+      total: matching.length,
+      kinds: [...new Set(visible.map((j) => j.kind))].sort(),
+      jobs: page.map((job): Job => {
+        const out: SimJob = {
+          ...job,
+          started_at:
+            job.started_at ??
+            (NEVER_STARTED.has(job.status) ? null : job.created_at),
+          attempts: job.attempts ?? (NEVER_STARTED.has(job.status) ? 0 : 1),
+          priority: job.priority ?? (job.kind === "download" ? 5 : 3),
+          warnings: job.warnings ?? [],
+          next_run: job.next_run ?? null,
+        }
+        delete out.user_id
+        delete out.runs
+        delete out.retry_base
+        return out
+      }),
       downloads_enabled: state.tidal.download,
     }
     return { status: 200, body: listing }
@@ -2580,10 +2799,17 @@ function handleLibrary(
           throw new SimError(429, "Weekly download quota reached")
         }
       }
-      // Keep the attempts so far; the retry starts a fresh one later.
+      // Keep the runs so far; the retry starts its attempt count over at 1
+      // and, as on the server, clears the job's own counter, start time and
+      // the previous try's warnings.
       job.runs = jobRuns(job)
+      job.retry_base = job.runs.length
       job.progress = 0
       job.error = null
+      job.attempts = 0
+      job.started_at = null
+      job.warnings = []
+      job.next_run = null
     }
     job.status = next
     job.finished_at = next === "cancelled" ? new Date().toISOString() : null
@@ -2870,7 +3096,7 @@ export function createLibraryTransport(options: {
         options.role?.() ?? undefined,
         options.userId?.() ?? undefined,
         {
-          users: options.users?.() ?? demoUsers,
+          users: options.users?.() ?? demoHousehold,
           origin:
             typeof location !== "undefined"
               ? location.origin
@@ -2904,11 +3130,67 @@ function defaultStore(): KeyValueStore {
 /* Fake API (dev only)                                                      */
 /* ------------------------------------------------------------------------ */
 
+/** People who can sign in to the demo (bootstrap admin and configured). */
 export const demoUsers: User[] = [
-  { id: 1, name: "Alex Morgan", role: "admin", theme: "dark" },
-  { id: 2, name: "Jordan Lee", role: "member", theme: "system" },
-  { id: 3, name: "Riley Chen", role: "member", theme: "light" },
+  {
+    id: 1,
+    name: "Alex Morgan",
+    role: "admin",
+    theme: "dark",
+    plex_account_id: null,
+    login_access: "bootstrap",
+  },
+  {
+    id: 2,
+    name: "Jordan Lee",
+    role: "member",
+    theme: "system",
+    plex_account_id: 2_873_102,
+    login_access: "configured",
+  },
+  {
+    id: 3,
+    name: "Riley Chen",
+    role: "member",
+    theme: "light",
+    plex_account_id: 3_390_447,
+    login_access: "configured",
+  },
 ]
+
+/**
+ * Plex listening profiles from account sync. Two are listening only (with
+ * look-alike names, told apart by plex.tv id); one has an admin grant.
+ */
+export const demoProfiles: User[] = [
+  {
+    id: 4,
+    name: "Sam Ortiz",
+    role: "member",
+    theme: "system",
+    plex_account_id: 4_118_902,
+    login_access: "profile",
+  },
+  {
+    id: 5,
+    name: "Sam O.",
+    role: "member",
+    theme: "system",
+    plex_account_id: 5_602_177,
+    login_access: "profile",
+  },
+  {
+    id: 6,
+    name: "Taylor Brooks",
+    role: "member",
+    theme: "system",
+    plex_account_id: 4_870_215,
+    login_access: "granted",
+  },
+]
+
+/** Everyone on the admin Users page: sign-in accounts plus Plex profiles. */
+export const demoHousehold: User[] = [...demoUsers, ...demoProfiles]
 
 /**
  * "demo" (default): signed-in demo household with sample content.
@@ -2999,7 +3281,7 @@ export function createFakeTransport(options?: {
         role: () => user.role,
         userId: () => user.id,
         users: () =>
-          demoUsers.map((u) => ({
+          demoHousehold.map((u) => ({
             ...u,
             theme: state.themes[u.id] ?? u.theme,
           })),

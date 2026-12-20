@@ -35,13 +35,17 @@ are written in plain ASCII here.
    your Plex account. It links your listening history to you."
 3. Sign in to Plex and continue. MusicBuddy returns to Home.
 4. If sign-in fails, the page shows `Sign-in failed` with the reason. Your Plex
-   account must be on the server's allowlist (`PLEX_ADMIN_IDS` or
-   `PLEX_MEMBER_IDS`); ask an admin if it is not.
+   account must be allowed to sign in: either it is listed in the server's
+   configuration (`PLEX_ADMIN_IDS` or `PLEX_MEMBER_IDS`) or an admin has
+   granted your Plex login on `Users`. Ask an admin if it is not. Profiles are
+   created by the daily Plex account sync, so a household member can appear on
+   `Users` before they first sign in.
 
-Before any Plex admin has signed in, the page also shows `or bootstrap admin`
-with `Username` and `Password` and a `Sign in` button. The note reads "Only
-works until a Plex admin has signed in." In demo mode the note reads "Demo: use
-admin and any password."
+Before any Plex admin has signed in successfully, the page also shows `or
+bootstrap admin` with `Username` and `Password` and a `Sign in` button. The
+note reads "Only works until a Plex admin has signed in." The first successful
+sign-in by a configured Plex admin disables it; Plex account sync does not. In
+demo mode the note reads "Demo: use admin and any password."
 
 To sign out, open `Profile` from the sidebar and choose `Sign out`. Profile
 also shows your name, role badge (`Admin` or `Member`), `User #<id>` and the
@@ -49,7 +53,10 @@ also shows your name, role badge (`Admin` or `Member`), `User #<id>` and the
 
 ## Roles and permissions
 
-Every person signs in with their own Plex account.
+Every person signs in with their own Plex account. Admins are the numeric plex.tv
+account IDs listed in `PLEX_ADMIN_IDS`; anyone else allowed to sign in (listed in
+`PLEX_MEMBER_IDS` or granted login on `Users`) is a member. Plex account sync
+also creates listening-only profiles that cannot sign in until granted login.
 
 - **Admin**: sees everything, manages household members on the `Users` page,
   sees the admin sections on `Settings` (Plex, server settings), can import the
@@ -65,10 +72,21 @@ Two member settings on `Users` change what a member can do:
 - **`Needs approval`**: when on, the member's adds wait for an admin before
   anything is monitored or downloaded. The app toasts `Waiting for admin
   approval`, the item shows `Needs approval`, and the request appears in
-  `Downloads` > `Approvals`.
+  `Downloads` > `Approvals`. Linking to an existing library artist and the
+  chosen policy and release types apply only when an admin approves; rejecting
+  changes nothing.
 - **Weekly quotas**: `Artists per week` and `Downloads per week` (GB) limit how
   many artists a member can add and how much they can download each week.
   Leave a field blank for no limit. Admins have no approvals or quotas.
+
+`Users` also controls member sign-in. Profiles created by Plex account sync
+deny Plex login by default until an admin grants it; accounts listed in
+`PLEX_ADMIN_IDS` or `PLEX_MEMBER_IDS` are configured outside `Users` and can
+sign in regardless. Revoking sign-in signs the member out and clears their
+stored Plex token, but keeps their profile, listening history and
+recommendations. A grant lasts until you remove it, whether or not the person
+still shares the Plex server. Profiles of people who stop sharing stay listed;
+their discovery weight fades as they stop playing.
 
 Household sharing: the library is shared. Now Playing and recent plays,
 including names, tracks and times, are visible to everyone in the household;
@@ -141,12 +159,30 @@ fetched only for albums with no local artwork at all.
 
 When the library import is unsure about a file, it lands under `Import matches`
 heading with the description "Files matched with low confidence during import.
-Paste the right MusicBrainz ID to match them." Each row shows the best guess,
-a confidence badge such as `87% match`, a `MusicBrainz ID or URL` field and a
-`Match` button, plus a MusicBrainz lookup link. Admins can paste the
-MusicBrainz UUID or page address and choose `Match`. Members see the note "An
-admin confirms the match." Empty state: `Nothing to review` and "Files matched
-with low confidence during import wait here for a quick check."
+Paste the right MusicBrainz ID to match them, ignore them, or move the file to
+the recycle folder." Each row shows the best guess, a confidence badge such as
+`87% match`, a `MusicBrainz ID or URL` field and a `Match` button, plus a
+MusicBrainz lookup link. Members see the note "An admin confirms the match."
+
+Admins also get `Ignore` and `Move to recycle`. `Ignore` keeps the file as it is
+and stops flagging it; the hint reads "Ignore keeps the file as it is and stops
+flagging it, even on a re-import." The toast says `Ignored <artist> · <title>;
+the file stays as is`. `Match` and `Ignore` stick to that track when the same
+file is re-imported.
+
+`Move to recycle` looks up the current file each time the dialog opens
+(`Looking up the file...`; on failure, `Couldn't find the file: <reason>` with
+`Try again`) and then shows `Move this file to the recycle folder?` with the
+track, its best guess and the file's path in the library folder, plus how long
+it stays (the configured `Keep replaced files` days, default 14). Once the file
+is shown, choose `Move file to recycle`; the file moves to the recycle folder,
+leaves the library and this list, and listeners keep their plays. If the file
+is swapped during the move, MusicBuddy restores it or leaves a recycle entry
+marked `conflict` for manual review, and the track stays. You can restore it
+manually from `.recycle` before purge.
+
+Empty state: `Nothing to review` and "Files matched with low confidence during
+import wait here for a quick check."
 
 ### Tag differences (admin)
 
@@ -176,9 +212,23 @@ up here."
 `Search TIDAL` opens a dialog that says "Monitor artists and download albums in
 lossless FLAC." Type an `Artist or album` name. Results are grouped under
 `Artists` and `Albums`; opening an artist shows `Albums by <name>` with `All
-results` to go back. On an artist choose `Monitor` (or the `Monitored` badge).
-On an album choose `Download`; status badges show `Queued`, `Downloading` or
-`In library`.
+results` to go back. On an artist choose `Monitor` (or see the `Monitored`
+badge). `Monitor` opens the Add dialog `Add <name>`, where you choose the policy
+and release types up front (the same choices as the monitor dialog), then
+choose `Add artist`. The name used to link the TIDAL artist to your library is
+looked up from TIDAL itself, not taken from the browser. If several library
+artists without a TIDAL ID share the name, the dialog shows a conflict asking
+you to monitor the right one from the library instead. Adding an artist whose
+name matches exactly one library artist with no TIDAL ID links to that artist
+instead of creating a duplicate. On an album choose `Download`; status badges
+show `Queued`, `Downloading` or `In library`.
+
+Press Ctrl/Cmd+K to open global search. It also lists `TIDAL artists` that
+aren't monitored yet, each marked `Add` or `In library`; choosing one opens the
+same `Add <name>` dialog. This needs the shared TIDAL download account. Without
+it, admins see the hint `Link the TIDAL download account in Settings to add new
+artists` and members see no TIDAL section. Searching TIDAL from global search
+shows `Searching TIDAL...` or `No new artists on TIDAL match "<query>".`
 
 If the shared download account is not linked, the dialog shows `TIDAL isn't
 linked yet`: admins see "Link the shared download account to search TIDAL and
@@ -202,13 +252,16 @@ Wanted and download as soon as TIDAL has them."
   type is required (`Pick at least one release type.`).
 
 Buttons are `Stop monitoring` (when already monitored), `Cancel` and `Monitor`
-or `Save`.
+or `Save`. The Add dialog (`Add <name>`) uses the same policy and release types
+controls, with `Cancel` and `Add artist`; a 409 conflict appears in an alert
+titled `Couldn't add <name>`.
 
 ### Import library (admin)
 
 `Import library` scans the configured music folder and matches files to
 MusicBrainz. Matches below the `Review threshold` (default 0.9) go to `Review`.
-The job appears on `Jobs` and can be paused or resumed there.
+Oversized numeric tags (track and disc numbers, year) are ignored. The job
+appears on `Jobs` and can be paused or resumed there.
 
 ## Downloads
 
@@ -406,6 +459,23 @@ Empty state: `No jobs yet` ("Imports, downloads and scheduled work show up
 here with their progress and errors."). Admins also get an `Import library`
 button here.
 
+The list shows 25 jobs per page with `Previous` and `Next`, and a range line
+such as `1-25 of 60`. Use the `Job type` filter (`All types` or one type) to
+narrow the list; a type with no jobs shows "Nothing of this type is listed
+right now. Older jobs may have been cleaned up." The first warning shows
+inline; when a job has more, `Show N more` expands them and `Hide` collapses
+them. Open a job to see its attempts oldest first, with start time, duration,
+status and error; a retry starts the attempt count over, clears that job's
+previous warnings while keeping its other state so warnings reflect the new
+attempt, and the list marks `Attempt count restarted`.
+
+The scheduler keeps the latest 1000 finished (`Done` or `Cancelled`) jobs
+across all users and prunes older ones by finish time in batches at most every
+10 minutes; their attempts are removed with them. Cancelled downloads are
+always kept because they may be needed to recover partially replaced albums.
+Failed, rejected, active, waiting-approval and recovery jobs are also kept.
+`Downloads` > `History` and the job metrics reflect the retained jobs.
+
 If downloads are off because no shared TIDAL download account is linked, the
 page notes: "Download jobs wait until a TIDAL download account is linked in
 Settings."
@@ -525,8 +595,19 @@ to."
 - **Accounts**: "Plex reports a server-local account with each play. Pick who
   each one is; their unattributed plays move to that person." The table lists
   `Plex account` (with `Server account <id>`), `Member` (`Nobody` or a
-  household member) and `Unattributed plays`. Empty message: "No Plex accounts
-  yet. They appear after the first play arrives through the webhook."
+  household member) and `Unattributed plays`. The scheduled `Plex accounts
+  sync` fills the table from Plex Home and server-shared users plus the
+  verified server owner, linking server accounts to numeric Plex account IDs,
+  and provisions listening profiles on `Users`. It matches server-local
+  accounts to plex.tv identities by unique name or username; ambiguous names
+  stay unmapped with a job warning. It keeps manual `Member` picks and
+  `Nobody` resets; manual mappings win and are kept. Because profiles are
+  auto-created, a unique but wrong name match attributes plays to that profile
+  until an admin corrects it here. Guest account 0 is never auto-mapped, but
+  an admin may map it manually and that mapping is preserved. Existing
+  unambiguous mappings attribute earlier plays to the right person. Empty
+  message: "No Plex accounts yet. They appear after the first play arrives
+  through the webhook."
 
 ### Library
 
@@ -688,23 +769,45 @@ households."
 
 ## Users (admin)
 
-`Users` lists "Household members who can sign in. Everyone signs in with their
-own Plex account." The note says: "Members who need approval send their adds to
-Downloads > Approvals. Weekly quotas count artists added and GB downloaded;
-leave blank for no limit. Discovery sets each person's auto-add rules."
+`Users` lists "Everyone in the household: people who sign in with their own
+Plex account, and listening profiles from Plex account sync." The note says:
+"Members who need approval send their adds to Downloads > Approvals. Weekly
+quotas count artists added and GB downloaded; leave blank for no limit.
+Discovery sets each person's auto-add rules." A second note explains: "Plex
+account sync adds a listening profile for everyone on your Plex server, even if
+they never sign in here. Profiles are listening only until you grant login,
+which gives member access. Numbers next to names are plex.tv account IDs."
 
-Each row shows the member's name, `Admin` or `Member` badge, `Theme: <name>`,
-and for members:
+Each row shows the member's name, `Admin` or `Member` badge, `Theme: <name>`
+(not on listening-only profiles), and for members:
 
 - `Needs approval` switch.
 - `Artists per week` and `Downloads per week` (GB), with placeholder `No
   limit`. Errors: "Enter a whole number, or leave blank for no limit." and
   "Enter a number of GB, or leave blank for no limit."
 - `Discovery` button to edit their auto-add settings.
+- Plex sign-in access. Profiles come from Plex account sync, including for
+  people who have not signed in yet. The badge shows `Listening only` (login
+  denied by default), `Can sign in` (explicit admin grant), `Set by config`
+  (listed in `PLEX_ADMIN_IDS` or `PLEX_MEMBER_IDS`; tooltip "Sign-in comes
+  from PLEX_ADMIN_IDS or PLEX_MEMBER_IDS on the server. Change it there.") or
+  `Bootstrap` (the local bootstrap admin). Listening-only profiles have a
+  `Grant login` button; granted profiles have `Revoke login`, which opens
+  `Revoke login for <name>?` ("They are signed out on every device right away
+  and can no longer sign in. Their listening history, profile and
+  recommendations stay, and you can grant login again later.") with `Keep
+  access` and `Revoke login`. Configured accounts and the bootstrap admin are
+  managed outside `Users`, and only `PLEX_ADMIN_IDS` grants `Admin`. Revoking
+  signs the member out everywhere and clears their stored Plex token, but keeps
+  their profile, listening history and recommendations. A grant lasts until
+  you revoke it, whether or not they still share the Plex server. Profiles of
+  people who stop sharing stay listed; their discovery weight fades as they
+  stop playing.
 
 Admins show "Admins have no approvals or quotas." Non-admins who open `Users`
-see `Admins only`. Empty state: `No users yet` ("Members appear here after
-they sign in with Plex for the first time.").
+see `Admins only`. Empty state: `No users yet` ("Plex account sync adds a
+listening profile for each person on your Plex server. Grant a profile login
+here to let them sign in.").
 
 ## Admin tasks
 
@@ -724,15 +827,23 @@ their own TIDAL account for favorites.
 2. In Plex Web, sign in as the server owner, open Settings, then Webhooks,
    choose `Add Webhook`, paste the URL and save. Plex Pass is required on the
    server owner's account; shared users are covered.
-3. After plays arrive, `Settings` > `Plex` > `Accounts` lists each Plex
-   server-local account. Pick the household member under `Member`; their
-   unattributed plays are reassigned to that person. Choose `Nobody` to clear a
-   mapping.
+3. `Settings` > `Plex` > `Accounts` lists each Plex server-local account. The
+   daily `Plex accounts sync` links them automatically: owner server account 1
+   to the verified server owner, other server accounts to the one Plex Home or
+   server-shared user with that name or username. Existing unambiguous links
+   attribute earlier plays to that person. You can still pick a household
+   member under `Member` (manual picks win and are kept by later syncs), or
+   choose `Nobody` to clear a link. Because profiles are auto-created, a
+   unique but wrong name match attributes plays to that profile until you
+   correct the `Member` here; manual picks win and are preserved. If several
+   Plex users share a name, sync leaves that server account unmapped and adds
+   a warning on `Jobs`; pick the member manually.
 4. If Plex sends plays as account 0 (usually while guest access is on), the
-   `Some plays arrive without an account` warning appears. It explains that
-   MusicBuddy cannot tell whose plays they are, so they stay unattributed. Turn
-   off guest access in Plex under Settings > Users & Sharing, and make sure
-   each person plays from their own Plex Home user, not a shared one.
+   `Some plays arrive without an account` warning appears. MusicBuddy never
+   auto-maps account 0, so those plays stay unattributed until an admin picks
+   a member under `Member`; that manual mapping is preserved. Turn off guest
+   access in Plex under Settings > Users & Sharing, and make sure each person
+   plays from their own Plex Home user, not a shared one.
 5. `Rotate URL` gives a new webhook URL; the old one stops working right away,
    so update Plex Webhooks at the same time.
 
@@ -740,8 +851,9 @@ their own TIDAL account for favorites.
 
 Open `Downloads` > `Approvals` to approve or reject pending requests from
 members with `Needs approval` on. Approved requests continue (monitor the
-artist or queue the download); rejected download requests appear on
-`Downloads` > `Failed` as `Rejected`.
+artist or queue the download) and apply linking to an existing library artist
+plus the chosen policy and release types. Rejecting changes nothing; rejected
+download requests appear on `Downloads` > `Failed` as `Rejected`.
 
 ### Quotas and limits
 
@@ -775,12 +887,12 @@ provider, link and TIDAL-unlinked notices are shown to admins.
 ### Recycle folder
 
 Removed or replaced music files (for example singles replaced by their album,
-or duplicate copies you choose not to keep) move to the `.recycle` folder
-inside the shared music library. They stay there for `Keep replaced files`
-days (default 14) and the `Recycle purge` job deletes older entries. Until
-then you can restore a file manually from the recycle folder. The recycle
-folder uses file locking, so the library share needs working POSIX locks
-(NFSv4 or similar).
+duplicate copies you choose not to keep, or a file you recycle from `Library` >
+`Review`) move to the `.recycle` folder inside the shared music library. They
+stay there for `Keep replaced files` days (default 14) and the `Recycle purge`
+job deletes older entries. Until then you can restore a file manually from the
+recycle folder; there is no Restore button. The recycle folder uses file
+locking, so the library share needs working POSIX locks (NFSv4 or similar).
 
 ### Metadata authority and autofix
 
@@ -850,12 +962,15 @@ re-importing the same file skips duplicates.
 
 ### Artist identity conflict (409)
 
-If adding or grabbing an artist fails with the alert `Can't grab <name> yet`
-("This artist matches two different library entries. An admin needs to fix
-them before it can be added."), the same artist exists twice in the library
-under different IDs (for example one row has the MusicBrainz ID and another
-has the TIDAL ID). There is no merge screen yet; an admin needs to fix the
-duplicate library artist rows before the pick can be added.
+If adding or grabbing an artist returns 409, the same name exists on several
+library rows. `Can't grab <name> yet` ("This artist matches two different
+library entries. An admin needs to fix them before it can be added.") means
+one row has the MusicBrainz ID and another has the TIDAL ID. The Add dialog's
+`Couldn't add <name>` alert ("`N` library artists are called `<name>`. Monitor
+the right one from the Library's Artists tab instead.") means several library
+artists without a TIDAL ID share the name; monitor the right one from `Library`
+> `Artists`. There is no merge screen yet; an admin needs to fix the duplicate
+library artist rows.
 
 ### Downloads are disabled after linking
 

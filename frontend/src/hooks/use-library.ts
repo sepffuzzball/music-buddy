@@ -2,6 +2,7 @@ import * as React from "react"
 import {
   keepPreviousData,
   useInfiniteQuery,
+  useIsMutating,
   useMutation,
   useQuery,
   useQueryClient,
@@ -18,12 +19,15 @@ import {
   type ApiClient,
   type JobAction,
   type LibraryListing,
+  type MonitorPolicy,
+  type ReleaseType,
+  type ReviewFile,
   type Role,
   type TidalKind,
   type UserScope,
 } from "@/api"
 import { createLibraryTransport, DEMO_LIBRARY_KEY } from "@/demo"
-import { jobState } from "@/lib/library"
+import { JOBS_PAGE_SIZE, jobState } from "@/lib/library"
 
 export const LIBRARY_PAGE_SIZE = 100
 
@@ -153,12 +157,13 @@ export function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : "Something went wrong"
 }
 
-export function useTidalStatus() {
+export function useTidalStatus({ enabled = true }: { enabled?: boolean } = {}) {
   const { client, mode, userId } = useLibraryClient()
   return useQuery({
     queryKey: libraryKeys.tidal(mode, userId),
     queryFn: client.tidalStatus,
     staleTime: 30_000,
+    enabled,
   })
 }
 
@@ -231,13 +236,52 @@ export function useJobs() {
 }
 
 /**
- * A job's attempts, loaded on demand (pass `enabled` once the row is
- * expanded). Keyed under jobs, so job mutations refresh it too.
+ * One page of jobs for the Jobs page, optionally of one type. Keyed under
+ * jobs, so job mutations refresh it too; polls while a listed job is queued
+ * or running on a real server.
  */
-export function useJobRuns(id: number, enabled: boolean) {
+export function useJobsPage({
+  kind,
+  offset,
+  limit = JOBS_PAGE_SIZE,
+}: {
+  kind?: string
+  offset: number
+  limit?: number
+}) {
   const { client, mode, userId } = useLibraryClient()
   return useQuery({
-    queryKey: [...libraryKeys.jobs(mode, userId), "runs", id],
+    queryKey: [
+      ...libraryKeys.jobs(mode, userId),
+      "page",
+      kind ?? "",
+      offset,
+      limit,
+    ],
+    queryFn: () => client.jobsPage({ kind, offset, limit }),
+    staleTime: 5_000,
+    // No placeholder rows: a page never shows (or acts on) another page's,
+    // filter's or account's jobs while it loads.
+    refetchInterval: (query) =>
+      mode === "live" &&
+      query.state.data?.jobs.some((j) =>
+        ["queued", "running"].includes(jobState(j.status))
+      )
+        ? 4_000
+        : false,
+  })
+}
+
+/**
+ * A job's attempts, loaded on demand (pass `enabled` once the row is
+ * expanded). Keyed under jobs, so job mutations refresh it too. `version`
+ * (e.g. the job's status and attempt count) refetches an open list when the
+ * job moves on, as polling only refreshes the jobs list itself.
+ */
+export function useJobRuns(id: number, enabled: boolean, version = "") {
+  const { client, mode, userId } = useLibraryClient()
+  return useQuery({
+    queryKey: [...libraryKeys.jobs(mode, userId), "runs", id, version],
     queryFn: () => client.jobRuns(id),
     enabled,
     staleTime: 10_000,
@@ -247,6 +291,8 @@ export function useJobRuns(id: number, enabled: boolean) {
 export function useLibraryMutation<TVars, TResult>(
   run: (client: ApiClient, vars: TVars) => Promise<TResult>,
   options: {
+    /** Groups mutations, e.g. to tell whether any of a kind is in flight. */
+    mutationKey?: QueryKey
     invalidates: LibraryKey[]
     success?: (result: TResult, vars: TVars) => string | null
     /** Return true when the error is shown elsewhere (e.g. inline). */
@@ -256,6 +302,7 @@ export function useLibraryMutation<TVars, TResult>(
   const { client, mode, userId } = useLibraryClient()
   const queryClient = useQueryClient()
   return useMutation({
+    mutationKey: options.mutationKey,
     mutationFn: (vars: TVars) => run(client, vars),
     onSuccess: async (result, vars) => {
       const message = options.success?.(result, vars)
@@ -328,22 +375,96 @@ export function useImportLibrary() {
   })
 }
 
+/**
+ * Shared by every import-match action (match, ignore, recycle), so the page
+ * can hold off new ones while one is in flight (see useReviewActionPending).
+ */
+export const REVIEW_ACTION_KEY = ["library-review-action"] as const
+
+/** Whether any import-match action is in flight, on any row. */
+export function useReviewActionPending() {
+  return useIsMutating({ mutationKey: REVIEW_ACTION_KEY }) > 0
+}
+
 export function useResolveReview() {
   return useLibraryMutation(
     (c, vars: { id: number; mbid: string; label: string }) =>
       c.resolveReview(vars.id, vars.mbid),
     {
+      mutationKey: REVIEW_ACTION_KEY,
       invalidates: [libraryKeys.library],
       success: (_r, vars) => `Matched ${vars.label}`,
     }
   )
 }
 
-export function useAddArtist() {
+/** Admin: keep the file and stop flagging it, even on re-import. */
+export function useIgnoreReview() {
   return useLibraryMutation(
-    (c, vars: { tidalId: string; name: string }) =>
-      c.addArtist(vars.tidalId, vars.name),
+    (c, vars: { id: number; label: string }) => c.ignoreReview(vars.id),
     {
+      mutationKey: REVIEW_ACTION_KEY,
+      invalidates: [libraryKeys.library],
+      success: (_r, vars) => `Ignored ${vars.label}; the file stays as is`,
+    }
+  )
+}
+
+/**
+ * Admin: where a review track's file is right now. A mutation, not a query,
+ * on purpose: it runs only when the recycle dialog opens and is never cached,
+ * so the dialog never shows (or confirms) a path from an earlier look.
+ * Errors are shown inline in the dialog.
+ */
+export function useReviewFile() {
+  return useLibraryMutation((c, id: number) => c.reviewFile(id), {
+    invalidates: [],
+    handleError: () => true,
+  })
+}
+
+/** Admin: move the file to recycle, echoing the path and version shown. */
+export function useRecycleReview() {
+  return useLibraryMutation(
+    (c, vars: { id: number; file: ReviewFile; label: string }) =>
+      c.recycleReview(vars.id, vars.file),
+    {
+      mutationKey: REVIEW_ACTION_KEY,
+      invalidates: [libraryKeys.library],
+      success: (_r, vars) => `Moved ${vars.label} to the recycle folder`,
+      handleError: (error, vars) => {
+        toast.error(`Couldn't recycle ${vars.label}`, {
+          description: errorMessage(error),
+        })
+        return true
+      },
+    }
+  )
+}
+
+export function useAddArtist({
+  inlineConflicts = false,
+}: {
+  /** Leave 409s (e.g. an ambiguous name) to the caller to show inline. */
+  inlineConflicts?: boolean
+} = {}) {
+  return useLibraryMutation(
+    (
+      c,
+      vars: {
+        tidalId: string
+        name: string
+        policy?: MonitorPolicy
+        releaseTypes?: ReleaseType[]
+      }
+    ) =>
+      c.addArtist(vars.tidalId, vars.name, {
+        policy: vars.policy,
+        release_types: vars.releaseTypes,
+      }),
+    {
+      handleError: (error) =>
+        inlineConflicts && error instanceof ApiError && error.status === 409,
       invalidates: [
         libraryKeys.library,
         libraryKeys.wanted,

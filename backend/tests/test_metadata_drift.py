@@ -28,7 +28,10 @@ from musicbuddy.db.session import (
 )
 from musicbuddy.jobs import control, metadata, scheduler
 from musicbuddy.pipeline.audio import patch_flac_tags
-from musicbuddy.providers.musicbrainz import FakeMusicBrainzProvider
+from musicbuddy.providers.musicbrainz import (
+    FakeMusicBrainzProvider,
+    MusicBrainzProviderError,
+)
 from musicbuddy.providers.tidal.fake import FakeSourceProvider
 
 TINY_FLAC = base64.b64decode(
@@ -2534,7 +2537,7 @@ def test_0016_m5_verify_migration_round_trip(fresh_db_url: str) -> None:
             }
         assert "verify_attempted_at" not in columns
 
-        alembic_command.upgrade(config, "head")
+        alembic_command.upgrade(config, "0016_m5_verify")
         assert current_revision(engine) == "0016_m5_verify"
         with psycopg.connect(fresh_db_url) as conn:
             column = conn.execute(
@@ -2556,7 +2559,7 @@ def test_0016_m5_verify_migration_round_trip(fresh_db_url: str) -> None:
             }
         assert "verify_attempted_at" not in columns
 
-        alembic_command.upgrade(config, "head")
+        alembic_command.upgrade(config, "0016_m5_verify")
         assert current_revision(engine) == "0016_m5_verify"
     finally:
         engine.dispose()
@@ -2730,3 +2733,209 @@ def test_metadata_claim_loss_during_album_failure_raises_without_warning(
     assert row.claim_token == "stolen-token"
     assert row.extra == {"marker": "unchanged"}
     assert row.heartbeat_at == observed["heartbeat_at"]
+
+
+class _SequencedMusicBrainzProvider:
+    def __init__(self, outcomes: list[Any]) -> None:
+        self.outcomes = list(outcomes)
+        self.calls: list[str] = []
+
+    def release(self, mbid: str) -> dict[str, Any] | None:
+        self.calls.append(mbid)
+        if not self.outcomes:
+            return None
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+def _seed_metadata_albums(
+    db: Session,
+    library: Path,
+    count: int,
+) -> list[Album]:
+    albums: list[Album] = []
+    for index in range(1, count + 1):
+        _artist, album = make_album(
+            db,
+            title=f"Album {index}",
+            mbid=f"rel-{index}",
+            tidal_id=None,
+            extra={},
+        )
+        track = make_track(
+            db,
+            album,
+            title="Track",
+            path_text=f"Artist/Album {index}/01 - Track.flac",
+            mbid=f"rec-{index}",
+            isrc=None,
+            extra={"disc_number": 1, "track_number": 1},
+        )
+        write_flac(
+            library / track.path,
+            {
+                "TITLE": "Track",
+                "TRACKNUMBER": "1",
+                "DISCNUMBER": "1",
+                "MUSICBRAINZ_ALBUMID": f"rel-{index}",
+                "MUSICBRAINZ_TRACKID": f"rec-{index}",
+                "MUSICBRAINZ_RECORDINGID": f"rec-{index}",
+            },
+        )
+        albums.append(album)
+    db.commit()
+    return albums
+
+
+def test_metadata_verify_skips_musicbrainz_after_five_consecutive_failures(
+    db: Session,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library = tmp_path / "library"
+    settings = settings_factory(library_path=str(library))
+    settings_store.update(
+        db,
+        {"metadata": {"nights": 1, "autofix": ["ids"]}},
+        app_key=settings.app_key,
+    )
+    albums = _seed_metadata_albums(db, library, 7)
+    failing_mb = _SequencedMusicBrainzProvider(
+        [MusicBrainzProviderError("MusicBrainz request failed") for _ in range(7)]
+    )
+    monkeypatch.setattr(
+        metadata,
+        "musicbrainz_provider_for",
+        lambda db_arg, settings_arg: failing_mb,
+    )
+    monkeypatch.setattr(metadata, "source_for", lambda db_arg, settings_arg: None)
+
+    job = make_job(db)
+    metadata.handle(db, job, settings)
+
+    db.refresh(job)
+    for album in albums:
+        db.refresh(album)
+    assert failing_mb.calls == [f"rel-{index}" for index in range(1, 6)]
+    warnings = job.extra.get("warnings")
+    assert isinstance(warnings, list)
+    summary = (
+        "Remaining MusicBrainz release lookups were skipped for this run after "
+        "5 failed lookups"
+    )
+    assert warnings.count(summary) == 1
+    assert len(warnings) == 6
+    assert job.claim_token == "metadata-token"
+    assert job.status == "running"
+    for album in albums:
+        assert album.verify_attempted_at is not None
+        assert album.verified_at is None
+
+    healthy_mb = FakeMusicBrainzProvider(
+        releases_by_mbid={
+            f"rel-{index}": mb_release(title="Track", mbid=f"rec-{index}")
+            for index in range(1, 8)
+        }
+    )
+    monkeypatch.setattr(
+        metadata,
+        "musicbrainz_provider_for",
+        lambda db_arg, settings_arg: healthy_mb,
+    )
+    metadata.handle(db, make_job(db), settings)
+
+    assert healthy_mb.release_lookup_calls == [
+        f"rel-{index}" for index in range(1, 8)
+    ]
+    for album in albums:
+        db.refresh(album)
+        assert album.verified_at is not None
+
+
+@pytest.mark.parametrize("reset_outcome", ["release", None])
+def test_metadata_verify_musicbrainz_normal_response_resets_failure_count(
+    db: Session,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reset_outcome: str | None,
+) -> None:
+    library = tmp_path / "library"
+    settings = settings_factory(library_path=str(library))
+    settings_store.update(
+        db,
+        {"metadata": {"nights": 1, "autofix": ["ids"]}},
+        app_key=settings.app_key,
+    )
+    albums = _seed_metadata_albums(db, library, 9)
+    outcomes: list[Any] = [
+        MusicBrainzProviderError("MusicBrainz request failed") for _ in range(4)
+    ]
+    outcomes.append(
+        mb_release(title="Track", mbid="rec-5") if reset_outcome == "release" else None
+    )
+    outcomes.extend(
+        MusicBrainzProviderError("MusicBrainz request failed") for _ in range(4)
+    )
+    mb = _SequencedMusicBrainzProvider(outcomes)
+    monkeypatch.setattr(
+        metadata,
+        "musicbrainz_provider_for",
+        lambda db_arg, settings_arg: mb,
+    )
+    monkeypatch.setattr(metadata, "source_for", lambda db_arg, settings_arg: None)
+
+    job = make_job(db)
+    metadata.handle(db, job, settings)
+
+    db.refresh(job)
+    warnings = job.extra.get("warnings")
+    assert isinstance(warnings, list)
+    assert not any("skipped for this run" in warning for warning in warnings)
+    assert mb.calls == [f"rel-{index}" for index in range(1, 10)]
+    for index, album in enumerate(albums, start=1):
+        db.refresh(album)
+        if reset_outcome == "release" and index == 5:
+            assert album.verified_at is not None
+        else:
+            assert album.verified_at is None
+
+
+def test_metadata_verify_musicbrainz_unexpected_errors_do_not_open_circuit(
+    db: Session,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library = tmp_path / "library"
+    settings = settings_factory(library_path=str(library))
+    settings_store.update(
+        db,
+        {"metadata": {"nights": 1, "autofix": ["ids"]}},
+        app_key=settings.app_key,
+    )
+    _seed_metadata_albums(db, library, 10)
+    outcomes: list[Any] = [
+        RuntimeError("unexpected provider error") for _ in range(5)
+    ] + [
+        MusicBrainzProviderError("MusicBrainz request failed") for _ in range(5)
+    ]
+    mb = _SequencedMusicBrainzProvider(outcomes)
+    monkeypatch.setattr(
+        metadata,
+        "musicbrainz_provider_for",
+        lambda db_arg, settings_arg: mb,
+    )
+    monkeypatch.setattr(metadata, "source_for", lambda db_arg, settings_arg: None)
+
+    job = make_job(db)
+    metadata.handle(db, job, settings)
+
+    db.refresh(job)
+    warnings = job.extra.get("warnings")
+    assert isinstance(warnings, list)
+    assert not any("skipped for this run" in warning for warning in warnings)
+    assert mb.calls == [f"rel-{index}" for index in range(1, 11)]

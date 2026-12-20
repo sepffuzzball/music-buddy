@@ -85,6 +85,21 @@ test("demo: monitor an artist and browse their albums", async ({ page }) => {
   const dialog = await openTidalSearch(page)
   await dialog.getByRole("searchbox", { name: "Search TIDAL" }).fill("jungle")
   await dialog.getByRole("button", { name: "Monitor Jungle" }).click()
+  // Policy and release types come first, defaulting to all + album/EP/single.
+  const add = page.getByRole("dialog", { name: "Add Jungle" })
+  await expect(add.getByRole("radio", { name: /All releases/ })).toBeChecked()
+  for (const [type, on] of [
+    ["Album", "true"],
+    ["EP", "true"],
+    ["Single", "true"],
+    ["Live", "false"],
+  ] as const) {
+    await expect(
+      add.getByRole("button", { name: type, exact: true })
+    ).toHaveAttribute("aria-pressed", on)
+  }
+  await add.getByRole("button", { name: "Add artist" }).click()
+  await expect(add).toBeHidden()
   await expect(dialog.getByText("Monitored", { exact: true })).toBeVisible()
 
   await dialog.getByRole("searchbox", { name: "Search TIDAL" }).fill("tame")
@@ -124,6 +139,103 @@ test("demo: match a review item with a MusicBrainz ID", async ({ page }) => {
     page.getByRole("region", { name: "Import matches" }).getByRole("listitem")
   ).toHaveCount(2)
   await expect(page.getByRole("tab", { name: /Review/ })).toContainText("14")
+})
+
+const importMatches = (page: Page) =>
+  page.getByRole("region", { name: "Import matches" }).getByRole("listitem")
+
+test("demo: cancelling the recycle dialog changes nothing", async ({
+  page,
+}) => {
+  await seed(page)
+  await page.goto("/library?tab=review")
+  await expect(importMatches(page)).toHaveCount(3)
+
+  const open = page.getByRole("button", { name: "Move MGMT · Kids to recycle" })
+  await open.click()
+  const dialog = page.getByRole("alertdialog", {
+    name: "Move this file to the recycle folder?",
+  })
+  await expect(dialog).toBeVisible()
+  await expect(
+    dialog.getByText("MGMT/Oracular Spectacular/Kids.flac")
+  ).toBeVisible()
+  await expect(dialog).toContainText("MGMT · Kids")
+  await expect(dialog).toContainText("recycle folder for 14 days")
+  // Focus starts on Cancel, not on the destructive action.
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused()
+  await page.keyboard.press("Escape")
+  await expect(dialog).toBeHidden()
+  await expect(open).toBeFocused()
+
+  // Keyboard only: open, then Cancel.
+  await page.keyboard.press("Enter")
+  await expect(dialog).toBeVisible()
+  await page.keyboard.press("Enter")
+  await expect(dialog).toBeHidden()
+
+  await page.reload()
+  await expect(importMatches(page)).toHaveCount(3)
+})
+
+test("demo: move a review file to recycle after checking its path", async ({
+  page,
+}) => {
+  await seed(page)
+  await page.goto("/library?tab=review")
+  await page
+    .getByRole("button", {
+      name: "Move Fleetwood Mac · Go Your Own Way to recycle",
+    })
+    .click()
+  const dialog = page.getByRole("alertdialog")
+  await expect(
+    dialog.getByText("Fleetwood Mac/Rumours/Go Your Own Way.flac")
+  ).toBeVisible()
+  await dialog.getByRole("button", { name: "Move file to recycle" }).click()
+  await expect(dialog).toBeHidden()
+  await expect(
+    page.getByText(
+      "Moved Fleetwood Mac · Go Your Own Way to the recycle folder"
+    )
+  ).toBeVisible()
+  await expect(importMatches(page)).toHaveCount(2)
+  await expect(page.getByText("Fleetwood Mac · Go Your Own Way")).toHaveCount(0)
+  // 2 import matches left, plus 9 tag differences and 3 duplicate groups.
+  await expect(page.getByRole("tab", { name: /Review/ })).toContainText("14")
+
+  await page.reload()
+  await expect(importMatches(page)).toHaveCount(2)
+})
+
+test("demo: ignore a review track and keep its file", async ({ page }) => {
+  await seed(page)
+  await page.goto("/library?tab=review")
+  const ignore = page.getByRole("button", { name: "Ignore MGMT · Kids" })
+  await expect(ignore).toHaveAccessibleDescription(
+    /keeps the file as it is and stops flagging it, even on a re-import/
+  )
+  await ignore.click()
+  await expect(
+    page.getByText("Ignored MGMT · Kids; the file stays as is")
+  ).toBeVisible()
+  await expect(importMatches(page)).toHaveCount(2)
+  await page.reload()
+  await expect(importMatches(page)).toHaveCount(2)
+  await expect(page.getByText("MGMT · Kids")).toHaveCount(0)
+})
+
+test("demo: members see import matches read-only", async ({ page }) => {
+  await seed(page, "demo", 2)
+  await page.goto("/library?tab=review")
+  await expect(importMatches(page)).toHaveCount(3)
+  await expect(
+    page.getByText("An admin confirms the match.").first()
+  ).toBeVisible()
+  await expect(page.getByRole("button", { name: /^Ignore / })).toHaveCount(0)
+  await expect(page.getByRole("button", { name: /to recycle$/ })).toHaveCount(0)
+  await expect(page.getByRole("button", { name: /^Match / })).toHaveCount(0)
+  await expect(page.getByText(/\.flac/)).toHaveCount(0)
 })
 
 test("demo: pause, resume and cancel a job, then retry it", async ({

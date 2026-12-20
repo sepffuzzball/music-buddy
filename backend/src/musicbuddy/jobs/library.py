@@ -32,7 +32,7 @@ from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import Session
 
 from musicbuddy.core import limiter, quota, recycle, settings_store
-from musicbuddy.core.album_lock import album_lock, normalize_album_dir
+from musicbuddy.core.album_lock import album_dir_for, album_lock, normalize_album_dir
 from musicbuddy.core.artwork import detect_local_art, order_sidecar_names
 from musicbuddy.core.config import Settings
 from musicbuddy.core.fetch import ARTWORK_HOSTS, fetch_bytes
@@ -83,6 +83,12 @@ CONFIDENCE_ISRC = 0.95
 CONFIDENCE_NAME_DURATION = 0.7
 MAX_ARTWORK_BYTES = 20 * 1024 * 1024
 QUOTA_FLUSH_BYTES = 8 * 1024 * 1024
+MAX_MBID_LENGTH = 64
+MAX_ISRC_LENGTH = 32
+MAX_ALBUMARTIST_LENGTH = 255
+MAX_ALBUM_LENGTH = 512
+MAX_TITLE_LENGTH = 512
+MAX_TAG_NUMBER_DIGITS = 6
 _QUERY_RE = re.compile(r"(https?://[^\s?#\"'<>]+)[?#][^\s\"'<>]*")
 _CANCELLED_STATUSES = frozenset({"cancelled", "canceled", "aborted"})
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -427,6 +433,7 @@ class ParsedTrackFile:
     duration: float | None
     quality: dict[str, Any]
     tags: dict[str, list[str]]
+    oversized_tags: bool = False
 
 
 @dataclass
@@ -573,6 +580,46 @@ def _first_tag(tags: dict[str, list[str]], *keys: str) -> str | None:
     return None
 
 
+def _bounded_display_text(value: str, limit: int) -> tuple[str, bool]:
+    if len(value) <= limit:
+        return value, False
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+    suffix = f" [{digest}]"
+    prefix = value[: max(0, limit - len(suffix))]
+    return f"{prefix}{suffix}"[:limit], True
+
+
+def _import_isrc(tags: dict[str, list[str]]) -> tuple[str | None, bool]:
+    distinct: list[str] = []
+    for value in tags.get("ISRC", []) or []:
+        text = value.strip().upper()
+        if text and text not in distinct:
+            distinct.append(text)
+    if not distinct:
+        return None, False
+    oversized = any(len(text) > MAX_ISRC_LENGTH for text in distinct)
+    if oversized or len(distinct) != 1:
+        return None, oversized
+    return distinct[0], False
+
+
+def _tag_mbid(
+    tags: dict[str, list[str]], *keys: str
+) -> tuple[str | None, bool]:
+    value = _first_tag(tags, *keys)
+    if value is None:
+        return None, False
+    if len(value) > MAX_MBID_LENGTH:
+        return None, True
+    return value, False
+
+
+def _provider_mbid(value: str | None) -> str | None:
+    if not isinstance(value, str) or not value or len(value) > MAX_MBID_LENGTH:
+        return None
+    return value
+
+
 def _first_list(tags: dict[str, list[str]], *keys: str) -> list[str]:
     for key in keys:
         values = tags.get(key)
@@ -592,7 +639,7 @@ def _int_or_none(value: Any) -> int | None:
         return int(value)
     if isinstance(value, str):
         stripped = value.strip()
-        if stripped.isdigit():
+        if stripped.isdigit() and len(stripped) <= MAX_TAG_NUMBER_DIGITS:
             return int(stripped)
     return None
 
@@ -624,6 +671,8 @@ def _parse_date_text(raw: str | None) -> tuple[date | None, int | None]:
     if not raw:
         return None, None
     text = raw.strip()
+    if text.isdigit() and len(text) > MAX_TAG_NUMBER_DIGITS:
+        return None, None
     year: int | None = None
     match = re.match(r"^(\d{4})", text)
     if match:
@@ -731,10 +780,17 @@ def _read_track(path: Path, relative: Path) -> ParsedTrackFile | None:
     if isinstance(length, (int, float)) and not isinstance(length, bool) and length >= 0:
         duration = float(length)
 
-    title = _first_tag(tags, "TITLE") or path.stem
+    title, title_oversized = _bounded_display_text(
+        _first_tag(tags, "TITLE") or path.stem, MAX_TITLE_LENGTH
+    )
     artist = _first_tag(tags, "ARTIST", "ARTISTS") or "Unknown Artist"
-    albumartist = _first_tag(tags, "ALBUMARTIST", "ALBUM_ARTIST", "ARTIST") or artist
-    album = _first_tag(tags, "ALBUM") or "Unknown Album"
+    albumartist, albumartist_oversized = _bounded_display_text(
+        _first_tag(tags, "ALBUMARTIST", "ALBUM_ARTIST", "ARTIST") or artist,
+        MAX_ALBUMARTIST_LENGTH,
+    )
+    album, album_oversized = _bounded_display_text(
+        _first_tag(tags, "ALBUM") or "Unknown Album", MAX_ALBUM_LENGTH
+    )
     date_text = _first_tag(tags, "DATE", "YEAR", "ORIGINALDATE")
     release_date, date_year = _parse_date_text(date_text)
     year_tag = _positive_int_or_none(_first_tag(tags, "YEAR"))
@@ -755,23 +811,22 @@ def _read_track(path: Path, relative: Path) -> ParsedTrackFile | None:
         or inline_disc_total
     )
 
-    isrc_raw = _first_tag(tags, "ISRC")
-    isrc = isrc_raw.upper() if isrc_raw else None
-    recording_mbid = _first_tag(
+    isrc, isrc_oversized = _import_isrc(tags)
+    recording_mbid, recording_mbid_oversized = _tag_mbid(
         tags,
         "MUSICBRAINZ_TRACKID",
         "MUSICBRAINZ_TRACK_ID",
         "MUSICBRAINZ_RECORDINGID",
         "MUSICBRAINZ_RECORDING_ID",
     )
-    album_mbid = _first_tag(
+    album_mbid, album_mbid_oversized = _tag_mbid(
         tags,
         "MUSICBRAINZ_ALBUMID",
         "MUSICBRAINZ_ALBUM_ID",
         "MUSICBRAINZ_RELEASEID",
         "MUSICBRAINZ_RELEASE_ID",
     )
-    artist_mbid = _first_tag(
+    artist_mbid, artist_mbid_oversized = _tag_mbid(
         tags,
         "MUSICBRAINZ_ALBUMARTISTID",
         "MUSICBRAINZ_ALBUMARTIST_ID",
@@ -811,6 +866,17 @@ def _read_track(path: Path, relative: Path) -> ParsedTrackFile | None:
         duration=duration,
         quality=_extract_quality(audio, path),
         tags=tags,
+        oversized_tags=any(
+            (
+                title_oversized,
+                albumartist_oversized,
+                album_oversized,
+                isrc_oversized,
+                recording_mbid_oversized,
+                album_mbid_oversized,
+                artist_mbid_oversized,
+            )
+        ),
     )
 
 
@@ -903,6 +969,26 @@ class _ImportMusicBrainzState:
             self.circuit_open = True
 
 
+def _lookup_import_release_mbid(
+    album_mbid: str | None,
+    parsed: ParsedTrackFile,
+    provider: MusicBrainzProvider,
+    state: _ImportMusicBrainzState,
+) -> tuple[str | None, bool]:
+    """Return the barcode release MBID lookup result without mutating ORM state."""
+    if album_mbid is not None or not parsed.barcode:
+        return None, False
+    if state.circuit_open:
+        return None, True
+    try:
+        release_mbid = _provider_mbid(provider.lookup_release_by_barcode(parsed.barcode))
+    except MusicBrainzProviderError:
+        state.record_failure()
+        return None, True
+    state.record_success()
+    return release_mbid, False
+
+
 def _lookup_import_release(
     album: Album,
     parsed: ParsedTrackFile,
@@ -913,19 +999,12 @@ def _lookup_import_release(
 
     Returns True when the lookup is deferred because MusicBrainz is unavailable.
     """
-    if album.mbid is not None or not parsed.barcode:
-        return False
-    if state.circuit_open:
-        return True
-    try:
-        release_mbid = provider.lookup_release_by_barcode(parsed.barcode)
-    except MusicBrainzProviderError:
-        state.record_failure()
-        return True
-    state.record_success()
-    if release_mbid:
+    release_mbid, deferred = _lookup_import_release_mbid(
+        album.mbid, parsed, provider, state
+    )
+    if release_mbid and not album.mbid:
         album.mbid = release_mbid
-    return False
+    return deferred
 
 
 def _match_track_import(
@@ -933,8 +1012,9 @@ def _match_track_import(
     provider: MusicBrainzProvider,
     state: _ImportMusicBrainzState | None = None,
 ) -> tuple[str | None, float, str, bool]:
-    if parsed.recording_mbid:
-        return parsed.recording_mbid, CONFIDENCE_TAG, "tag", False
+    recording_mbid = _provider_mbid(parsed.recording_mbid)
+    if recording_mbid:
+        return recording_mbid, CONFIDENCE_TAG, "tag", False
     if state is not None and state.circuit_open:
         return None, 0.0, "deferred", True
     try:
@@ -951,7 +1031,8 @@ def _match_track_import(
         return None, 0.0, "deferred", True
     if state is not None:
         state.record_success()
-    if match.mbid:
+    match_mbid = _provider_mbid(match.mbid)
+    if match_mbid:
         if match.matched_by == "isrc":
             confidence = CONFIDENCE_ISRC
             source = "isrc"
@@ -959,8 +1040,63 @@ def _match_track_import(
             confidence = CONFIDENCE_NAME_DURATION
             source = "name_duration"
         needs_review = confidence < REVIEW_THRESHOLD
-        return match.mbid, confidence, source, needs_review
+        return match_mbid, confidence, source, needs_review
     return None, 0.0, "none", True
+
+
+_FileSignature = tuple[int, int, int]
+
+
+def _import_file_signature(path: Path) -> _FileSignature | None:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return (info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _import_review_marker(track: Track | None) -> str | None:
+    if track is None:
+        return None
+    extra = track.extra if isinstance(track.extra, dict) else {}
+    marker = extra.get("import_review")
+    if marker in ("ignored", "matched"):
+        return str(marker)
+    return None
+
+
+def _explicit_import_decision(track: Track) -> tuple[str | None, float, str]:
+    extra = track.extra if isinstance(track.extra, dict) else {}
+    source = extra.get("match_source")
+    if not isinstance(source, str) or not source:
+        source = "tag" if track.mbid else "none"
+    confidence = track.confidence if track.confidence is not None else 0.0
+    return track.mbid, float(confidence), source
+
+
+def _decide_import_track_match(
+    parsed: ParsedTrackFile,
+    existing: Track | None,
+    provider: MusicBrainzProvider,
+    state: _ImportMusicBrainzState | None,
+) -> tuple[str | None, float, str, bool]:
+    if existing is not None and _import_review_marker(existing) is not None:
+        mbid, confidence, match_source = _explicit_import_decision(existing)
+        return mbid, confidence, match_source, False
+    return _match_track_import(parsed, provider, state)
+
+
+def _reconcile_explicit_import_decision(
+    existing: Track | None,
+    match_result: tuple[str | None, float, str, bool],
+) -> tuple[str | None, float, str, bool, str | None]:
+    marker = _import_review_marker(existing)
+    if marker is not None and existing is not None:
+        mbid, confidence, match_source = _explicit_import_decision(existing)
+        return mbid, confidence, match_source, False, marker
+    return (*match_result, marker)
 
 
 def _upsert_import_track(
@@ -970,11 +1106,52 @@ def _upsert_import_track(
     album: Album,
     provider: MusicBrainzProvider,
     state: _ImportMusicBrainzState | None = None,
-) -> Track:
-    mbid, confidence, match_source, needs_review = _match_track_import(
-        parsed, provider, state
+    *,
+    file_signature: _FileSignature | None = None,
+    match_result: tuple[str | None, float, str, bool] | None = None,
+    had_existing: bool | None = None,
+    locked: bool = False,
+) -> Track | None:
+    path_key = parsed.relative.as_posix()
+    if locked:
+        existing = db.execute(
+            select(Track)
+            .where(Track.path == path_key)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        known_had_existing = (
+            bool(had_existing) if had_existing is not None else existing is not None
+        )
+        if known_had_existing and existing is None:
+            return None
+        if match_result is None:
+            match_result = _decide_import_track_match(parsed, existing, provider, state)
+    else:
+        with db.no_autoflush:
+            existing = db.scalar(
+                select(Track)
+                .where(Track.path == path_key)
+                .execution_options(populate_existing=True)
+            )
+        known_had_existing = existing is not None if had_existing is None else bool(had_existing)
+        if match_result is None:
+            match_result = _decide_import_track_match(parsed, existing, provider, state)
+        if file_signature is not None:
+            album_lock(db, normalize_album_dir(parsed.relative.parent.as_posix()))
+            if _import_file_signature(parsed.path) != file_signature:
+                return None
+            existing = db.execute(
+                select(Track)
+                .where(Track.path == path_key)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+            if known_had_existing and existing is None:
+                return None
+    mbid, confidence, match_source, needs_review, explicit_marker = (
+        _reconcile_explicit_import_decision(existing, match_result)
     )
-    existing = db.scalar(select(Track).where(Track.path == parsed.relative.as_posix()))
     extra: dict[str, Any] = dict(existing.extra or {}) if existing is not None else {}
     extra.update(
         {
@@ -989,17 +1166,17 @@ def _upsert_import_track(
             "needs_review": needs_review,
         }
     )
-    if match_source == "deferred":
+    if match_source == "deferred" and explicit_marker is None:
         extra["mb_lookup"] = "deferred"
         if state is not None:
-            state.deferred_tracks.add(parsed.relative.as_posix())
+            state.deferred_tracks.add(path_key)
     else:
         extra.pop("mb_lookup", None)
     if existing is None:
         track = Track(
             album_id=album.id,
             title=parsed.title,
-            path=parsed.relative.as_posix(),
+            path=path_key,
             isrc=parsed.isrc,
             mbid=mbid,
             confidence=confidence,
@@ -1085,83 +1262,138 @@ def _handle_import(db: Session, job: Job, settings: Settings) -> None:
     album_objects: dict[int, Album] = {}
     album_dirs: dict[int, set[str]] = {}
     album_audio: dict[int, list[Path]] = {}
+    oversized_imports = 0
     try:
         for index, (path, relative) in enumerate(audio_files, start=1):
-            parsed = _read_track(path, relative)
+            file_signature = _import_file_signature(path)
+            parsed = _read_track(path, relative) if file_signature is not None else None
             if parsed is not None:
-                artist_key = parsed.albumartist.strip().casefold()
-                artist = artist_cache.get(artist_key)
-                if artist is None:
-                    artist = _find_artist(db, parsed.albumartist)
+                path_key = relative.as_posix()
+                with db.no_autoflush:
+                    existing_track = db.scalar(
+                        select(Track)
+                        .where(Track.path == path_key)
+                        .execution_options(populate_existing=True)
+                    )
+                    pre_artist = _find_artist(db, parsed.albumartist)
+                    pre_album = (
+                        _find_album(db, int(pre_artist.id), parsed.album)
+                        if pre_artist is not None and pre_artist.id is not None
+                        else None
+                    )
+                    lock_key: str | None = None
+                    if pre_album is not None and pre_album.id is not None:
+                        existing_dir = album_dir_for(db, int(pre_album.id))
+                        if existing_dir is not None:
+                            lock_key = normalize_album_dir(existing_dir)
+                    if lock_key is None:
+                        lock_key = normalize_album_dir(relative.parent.as_posix())
+
+                album_mbid = pre_album.mbid if pre_album is not None else None
+                if album_mbid is None:
+                    album_mbid = parsed.album_mbid
+                release_mbid, album_deferred = _lookup_import_release_mbid(
+                    album_mbid, parsed, provider, mb_state
+                )
+                track_match = _decide_import_track_match(
+                    parsed, existing_track, provider, mb_state
+                )
+
+                album_lock(db, lock_key or "")
+                if _import_file_signature(path) == file_signature:
+                    artist_key = parsed.albumartist.strip().casefold()
+                    artist = artist_cache.get(artist_key)
                     if artist is None:
-                        artist = Artist(
-                            name=parsed.albumartist,
-                            mbid=parsed.artist_mbid,
-                            monitored=False,
-                            policy="all",
-                            extra={},
-                        )
-                        db.add(artist)
-                        db.flush()
-                    artist_cache[artist_key] = artist
-                elif parsed.artist_mbid and not artist.mbid:
-                    artist.mbid = parsed.artist_mbid
+                        artist = _find_artist(db, parsed.albumartist)
+                        if artist is None:
+                            artist = Artist(
+                                name=parsed.albumartist,
+                                mbid=parsed.artist_mbid,
+                                monitored=False,
+                                policy="all",
+                                extra={},
+                            )
+                            db.add(artist)
+                            db.flush()
+                        artist_cache[artist_key] = artist
+                    elif parsed.artist_mbid and not artist.mbid:
+                        artist.mbid = parsed.artist_mbid
 
-                album_key = (artist.id, parsed.album.strip().casefold())
-                album = album_cache.get(album_key)
-                if album is None:
-                    album = _find_album(db, artist.id, parsed.album)
+                    album_key = (artist.id, parsed.album.strip().casefold())
+                    album = album_cache.get(album_key)
                     if album is None:
-                        album = Album(
-                            artist_id=artist.id,
-                            title=parsed.album,
-                            kind=parsed.kind,
-                            status="owned",
-                            extra={},
-                        )
-                        db.add(album)
-                        db.flush()
-                    album_cache[album_key] = album
-                if parsed.album_mbid and not album.mbid:
-                    album.mbid = parsed.album_mbid
-                album_deferred = _lookup_import_release(album, parsed, provider, mb_state)
-                if parsed.release_date is not None and album.release_date is None:
-                    album.release_date = parsed.release_date
-                album.kind = parsed.kind or album.kind
-                album.status = "owned"
-                album_extra = dict(album.extra or {})
-                album_extra.update(
-                    {
-                        "year": parsed.year,
-                        "date": parsed.date_text,
-                        "barcode": parsed.barcode,
-                        "label": parsed.label,
-                        "compilation": parsed.compilation,
-                        "explicit": parsed.explicit,
-                        "kind": parsed.kind,
-                    }
-                )
-                if album_deferred:
-                    album_extra["mb_lookup"] = "deferred"
-                else:
-                    album_extra.pop("mb_lookup", None)
-                if not album_extra.get("quality"):
-                    album_extra["quality"] = _quality_label(parsed.quality)
-                album.extra = album_extra
-                album_identifier = int(album.id or 0)
-                album_objects[album_identifier] = album
-                album_dirs.setdefault(album_identifier, set()).add(
-                    normalize_album_dir(relative.parent.as_posix())
-                )
-                album_audio.setdefault(album_identifier, []).append(path)
+                        album = _find_album(db, artist.id, parsed.album)
+                        if album is None:
+                            album = Album(
+                                artist_id=artist.id,
+                                title=parsed.album,
+                                kind=parsed.kind,
+                                status="owned",
+                                extra={},
+                            )
+                            db.add(album)
+                            db.flush()
+                        album_cache[album_key] = album
+                    if parsed.album_mbid and not album.mbid:
+                        album.mbid = parsed.album_mbid
+                    if release_mbid and not album.mbid:
+                        album.mbid = release_mbid
+                    if parsed.release_date is not None and album.release_date is None:
+                        album.release_date = parsed.release_date
+                    album.kind = parsed.kind or album.kind
+                    album.status = "owned"
+                    album_extra = dict(album.extra or {})
+                    album_extra.update(
+                        {
+                            "year": parsed.year,
+                            "date": parsed.date_text,
+                            "barcode": parsed.barcode,
+                            "label": parsed.label,
+                            "compilation": parsed.compilation,
+                            "explicit": parsed.explicit,
+                            "kind": parsed.kind,
+                        }
+                    )
+                    if album_deferred:
+                        album_extra["mb_lookup"] = "deferred"
+                    else:
+                        album_extra.pop("mb_lookup", None)
+                    if not album_extra.get("quality"):
+                        album_extra["quality"] = _quality_label(parsed.quality)
+                    album.extra = album_extra
+                    album_identifier = int(album.id or 0)
+                    album_objects[album_identifier] = album
+                    album_dirs.setdefault(album_identifier, set()).add(
+                        normalize_album_dir(relative.parent.as_posix())
+                    )
+                    album_audio.setdefault(album_identifier, []).append(path)
 
-                _upsert_import_track(db, parsed, artist, album, provider, mb_state)
+                    imported = _upsert_import_track(
+                        db,
+                        parsed,
+                        artist,
+                        album,
+                        provider,
+                        mb_state,
+                        match_result=track_match,
+                        had_existing=existing_track is not None,
+                        locked=True,
+                    )
+                    if imported is not None and parsed.oversized_tags:
+                        oversized_imports += 1
 
             job.progress = int(index * 100 / total)
             db.commit()
             if _refresh_paused(db, job):
                 db.commit()
                 return
+        if oversized_imports:
+            _record_warning(
+                job,
+                f"{oversized_imports} imported files had oversized tags; shortened "
+                "display text uses deterministic suffixes and original values "
+                "remain in metadata.",
+            )
         if mb_state.deferred_tracks:
             _record_warning(
                 job,

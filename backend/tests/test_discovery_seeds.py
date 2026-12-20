@@ -297,7 +297,7 @@ def test_0011_m4_discovery_migration_round_trip(fresh_db_url: str) -> None:
     try:
         alembic_command.upgrade(config, "0010_m3_fixes")
         alembic_command.upgrade(config, "head")
-        assert current_revision(engine) == "0016_m5_verify"
+        assert current_revision(engine) == "0017_plex_login"
 
         expected_tables = {
             "recommendations",
@@ -376,7 +376,7 @@ def test_0011_m4_discovery_migration_round_trip(fresh_db_url: str) -> None:
         assert not (expected_tables & tables)
 
         alembic_command.upgrade(config, "head")
-        assert current_revision(engine) == "0016_m5_verify"
+        assert current_revision(engine) == "0017_plex_login"
         with psycopg.connect(fresh_db_url) as conn:
             tables = {
                 row[0]
@@ -399,7 +399,7 @@ def test_0012_m4_aliases_migration_round_trip(fresh_db_url: str) -> None:
         alembic_command.upgrade(config, "0011_m4")
         assert current_revision(engine) == "0011_m4"
         alembic_command.upgrade(config, "head")
-        assert current_revision(engine) == "0016_m5_verify"
+        assert current_revision(engine) == "0017_plex_login"
         with psycopg.connect(fresh_db_url) as conn:
             columns = {
                 row[0]: row
@@ -436,6 +436,6 @@ def test_0012_m4_aliases_migration_round_trip(fresh_db_url: str) -> None:
         assert "aliases" not in columns
 
         alembic_command.upgrade(config, "head")
-        assert current_revision(engine) == "0016_m5_verify"
+        assert current_revision(engine) == "0017_plex_login"
     finally:
         engine.dispose()

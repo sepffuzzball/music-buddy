@@ -12,8 +12,8 @@ MusicBuddy is configured through environment variables. All settings are read at
 | `PUBLIC_BASE_URL` | No | `http://localhost:8080` | Public URL of MusicBuddy. Used for the Plex callback URL and for same-origin checks on mutating requests. The scheme/host must match the browser `Origin`. Non-loopback hosts must use `https://`; plain `http://` is allowed only for loopback hosts such as `localhost`, `127.0.0.1` and `[::1]`. |
 | `BOOTSTRAP_USERNAME` | No | - | Username of the local bootstrap admin. Created on first startup together with `BOOTSTRAP_PASSWORD`, hashed with Argon2. |
 | `BOOTSTRAP_PASSWORD` | No | - | Password of the local bootstrap admin. Read only on first startup; later changes require a fresh database. |
-| `PLEX_ADMIN_IDS` | No | empty | Comma-separated numeric Plex account IDs that sign in as `admin`. |
-| `PLEX_MEMBER_IDS` | No | empty | Comma-separated numeric Plex account IDs that sign in as `member`. |
+| `PLEX_ADMIN_IDS` | No | empty | Comma-separated numeric plex.tv account IDs that sign in as `admin` and may sign in without a Users grant. Configuration-managed, not editable on `Users`; only this variable grants admin. |
+| `PLEX_MEMBER_IDS` | No | empty | Comma-separated numeric plex.tv account IDs that sign in as `member` and may sign in without a Users grant. Configuration-managed, not editable on `Users`. |
 | `VERSION` | No | `0.0.0` | Version string returned by `GET /api/version` and included in `/metrics`. |
 | `LOG_FORMAT` | No | `json` | Log output format for `web`, `worker` and `migrate`: `json` emits one JSON object per line, `text` uses the human-readable format. Secrets are redacted in both formats. |
 | `METRICS_TOKEN` | No | empty | Optional bearer token for `GET /metrics`. When set, scrapes must send `Authorization: Bearer <token>`; empty allows unauthenticated scrapes. |
@@ -48,7 +48,7 @@ Environment variables configure the process at startup. All other settings are s
 | Area | Stored keys | Defaults | Where edited |
 | --- | --- | --- | --- |
 | Downloads & quality | `auto_download`, `standard_only`, `allow_lossy`, `download_concurrency`, `bandwidth_mb_s`, `daily_tracks`, `daily_gb`, `disk_min_free_pct`, `recycle_days`, `review_threshold` | Auto-download on; standard editions only off; lossy fallback off; 1 parallel download; 20 MB/s; 500 tracks and 25 GB per day; pause below 10% free disk; recycle 14 days; review threshold 0.9 | `Settings` > `Downloads & quality` (admin) |
-| Rate limits | `musicbrainz_rps`, `lastfm_rps`, `tidal_rps`, `tidal_burst`, `track_pause_s`, `album_pause_s` | MusicBrainz 1.0 req/s; Last.fm 1.0 req/s; TIDAL 2.0 req/s with burst 5; 2-8 s between tracks; 30-90 s between albums | `Settings` > `Rate limits` (admin) |
+| Rate limits | `musicbrainz_rps`, `lastfm_rps`, `tidal_rps`, `tidal_burst`, `track_pause_s`, `album_pause_s` | MusicBrainz 1.0 req/s; Last.fm 1.0 req/s; TIDAL 2.0 req/s with burst 5; 2-8 s between tracks; 30-90 s between albums. MusicBrainz throttles each HTTP attempt, including retries; metadata verify skips remaining MusicBrainz release lookups for the run after 5 consecutive MusicBrainz request failures (outages such as repeated 5xx or timeouts) and records a job warning; a not-found answer is a normal response and resets the count. | `Settings` > `Rate limits` (admin) |
 | Quiet hours and time zone | `quiet_hours_start`, `quiet_hours_end`, `timezone` | Quiet hours off (`null`); `UTC` | `Settings` > `Quiet hours & time zone` (admin) |
 | Schedules | `schedules` | See default schedules below | `Settings` > `Schedules` (admin) |
 | Notifications | `apprise_urls` | Empty | `Settings` > `Notifications` (admin); the `Send test` button calls `POST /api/settings/notifications/test` |
@@ -88,14 +88,17 @@ Default schedules are five-field cron expressions evaluated in the configured ti
 
 - On first startup the environment-provided bootstrap admin is created with a salted Argon2 password hash. Seeding takes a PostgreSQL advisory transaction lock before reading the state row, so concurrent first starts still create exactly one admin even when the singleton row does not exist yet. The bootstrap row is locked while logging in so issuance cannot race with Plex admin cutover.
 - Bootstrap login requires the CSRF token and matching origin like every mutation.
-- When the first Plex admin signs in, the bootstrap admin is disabled permanently, all of its sessions are revoked, and bootstrap login is no longer available. Roles are never granted to the first Plex user automatically: only `PLEX_ADMIN_IDS` grants admin, and only the union of `PLEX_ADMIN_IDS` and `PLEX_MEMBER_IDS` is allowed to sign in.
-- Accounts outside the allowlist are rejected. Existing Plex sessions re-check the allowlist and role on every request; a removed account's sessions are revoked and a changed allowlist role takes effect immediately.
+- The first successful Plex sign-in by an account in `PLEX_ADMIN_IDS` disables the bootstrap admin permanently, revokes all of its sessions and removes bootstrap login. Plex account sync alone does not disable it. Roles are never granted to the first Plex user automatically: only `PLEX_ADMIN_IDS` grants admin.
+- Plex login is default-deny. An account can sign in when it is listed in `PLEX_ADMIN_IDS` or `PLEX_MEMBER_IDS` (configuration-managed and not editable on `Users`) or when an admin grants its profile on `Users` (`plex_login_granted`). Plex account sync provisions listening-only profiles for home and server-shared identities plus the verified owner, so profiles can exist before first sign-in.
+- The Users page grants or revokes member login for Plex profiles. Env-eligible accounts report `login_access: configured` and cannot be toggled on Users; only `PLEX_ADMIN_IDS` grants admin. Revoking login clears the stored Plex token and revokes the member's sessions without deleting the profile, listens or recommendations. Grants persist independently of Plex shares.
+- Existing Plex sessions re-check access and role on every request; a removed or unlinked account's sessions are revoked and a changed allowlist role or revoked grant takes effect immediately.
 
 ## Plex sign-in flow
 
 - `POST /api/auth/plex` creates a strong PIN through `https://plex.tv/api/v2/pins?strong=true` and returns the Plex app authorization URL. A stable per-flow `X-Plex-Client-Identifier` and `X-Plex-Product: MusicBuddy` header are sent.
 - The authorization state is a short-lived (10 minutes) one-use random token stored hashed in the database and bound to the browser with an HTTP-only cookie. `/auth/plex/callback` consumes it atomically, verifies the PIN with `GET /api/v2/pins/{id}` and the account with `GET /api/v2/user`, then redirects to `/`.
 - The Plex token is encrypted with Fernet using `APP_KEY` before storage and is never returned by the API or logged.
+- Storage uses the numeric plex.tv account ID, not the server-local account ID from webhooks and history. Plex account sync maps server-local accounts from Plex Home and server-shared identities plus the verified owner by unique name or username, provisions listening-only profiles for them, attributes earlier plays for existing unambiguous mappings, and preserves manual links and unlinks. Manual mappings win and are kept. Ambiguous names stay unmapped with a job warning; a unique but wrong name match attributes plays to that profile until an admin corrects it in Settings > Plex accounts. Guest account 0 is never auto-mapped, but an admin may map it manually and that mapping is preserved.
 - In `DEMO_MODE=true`, `POST /api/auth/plex` returns the local URL `/` instead of sending the browser to `app.plex.tv`, and the callback redirects locally to `/`.
 
 ## Sessions, CSRF and proxies
@@ -123,8 +126,8 @@ Auth, session and users:
 - `GET /auth/plex/callback` - browser-bound one-use state callback, redirects to `/`.
 - `POST /api/auth/logout` - revoke the current session and clear cookies.
 - `PATCH /api/me/theme` - `{theme}` with `dark`, `light`, `system`, `tokyo-night`, `tokyo-night-storm`, `tokyo-night-day`, `catppuccin-latte`, `catppuccin-frappe`, `catppuccin-macchiato` or `catppuccin-mocha`.
-- `GET /api/users` - active users (admin).
-- `PATCH /api/users/{user_id}` - set `needs_approval` and weekly `quota_artists_week` / `quota_gb_week` (admin).
+- `GET /api/users` - active users (admin). Each row is `{id, name, role, theme, needs_approval, quota_artists_week, quota_gb_week, plex_account_id, login_access}`; `login_access` is `profile`, `granted`, `configured` or `bootstrap`.
+- `PATCH /api/users/{user_id}` - set `needs_approval`, weekly `quota_artists_week` / `quota_gb_week`, or grant/revoke member Plex login with `plex_login_granted` (admin). Granting requires a Plex profile with a positive `plex_account_id` not in `PLEX_ADMIN_IDS`/`PLEX_MEMBER_IDS` and not disabled; revoking clears the stored Plex token and sessions.
 
 Plex, webhooks and listen ingest:
 
@@ -132,7 +135,7 @@ Plex, webhooks and listen ingest:
 - `GET /api/admin/plex-webhook` - whether a webhook exists, plus the zero-account warning flag (admin).
 - `POST /api/admin/plex-webhook/rotate` - create or rotate the webhook URL and return it (admin).
 - `GET /api/admin/plex-accounts` - linked Plex server accounts and unattributed listen counts (admin).
-- `PATCH /api/admin/plex-accounts/{account_id}` - map or reset a Plex account's MusicBuddy user (admin).
+- `PATCH /api/admin/plex-accounts/{account_id}` - map or reset a Plex account's MusicBuddy user (admin); manual mappings win and are preserved by later syncs, including a manual mapping of guest server account 0.
 - `GET /api/me/listen-token` - whether a listen-ingest token exists and the submit URL.
 - `POST /api/me/listen-token` - create or replace the user's listen-ingest token and return `{token, submit_url}`.
 - `GET /1/validate-token` - ListenBrainz-compatible token check.
@@ -141,13 +144,16 @@ Plex, webhooks and listen ingest:
 Library, downloads, review and jobs:
 
 - `GET /api/library` - artists, albums and import review items.
-- `POST /api/library/artists` - add or activate an artist (`{tidal_id, name}`); may return `pending_approval`.
+- `POST /api/library/artists` - add or activate an artist (`{tidal_id, name}`, optional `policy` and `release_types`); may return `pending_approval`. MusicBuddy looks up the artist name from TIDAL itself for linking rather than trusting the browser's name. Links to the single unlinked library artist with the same name instead of duplicating; returns 409 when several unlinked same-name library artists exist. For a member whose adds need approval, the link and chosen policy/release types apply only on approval. Oversized tag identifiers are rejected for matching and stored raw values remain in metadata.
 - `POST /api/library/import` - start a library import job (admin).
-- `PATCH /api/library/review/{track_id}` - resolve an import review track's MusicBrainz ID (admin).
+- `PATCH /api/library/review/{track_id}` - resolve an import review track's MusicBrainz ID (admin); the match persists for the same track across re-import.
+- `POST /api/library/review/{track_id}/ignore` - ignore a review track (admin); persists across re-import and leaves the file in place.
+- `GET /api/library/review/{track_id}/file` - current `{path, version}` for the review track's file (admin).
+- `POST /api/library/review/{track_id}/recycle` - move that one file to the configured recycle folder, sending the shown `{path, version}` (admin); if the file is swapped mid-move, restores it or leaves a recycle entry marked `conflict` for manual review without removing the track. Listeners keep their plays. Restore manually before purge.
 - `POST /api/downloads` - request an album download (`{tidal_id}`).
-- `GET /api/jobs` - job list and whether downloads are enabled.
+- `GET /api/jobs` - job page and whether downloads are enabled. Optional query `kind`, `limit` (1-100) and `offset` (0 or more); returns `{jobs, downloads_enabled, total, kinds}` with `total` and `kinds` scoped to the caller's visible jobs.
 - `GET /api/jobs/{job_id}/runs` - run history for a job.
-- `POST /api/jobs/{job_id}/{action}` - pause, resume, retry or cancel a job.
+- `POST /api/jobs/{job_id}/{action}` - pause, resume, retry or cancel a job; retry clears that job's previous warnings while keeping its other state.
 - `PATCH /api/artists/{artist_id}` - set `monitored`, `policy` (`all`, `albums`, `albums_eps`, `future`) or `release_types`.
 - `GET /api/wanted` - wanted albums and releases.
 - `GET /api/review` - metadata drift and duplicate review items, filterable by kind and status (admin).
@@ -155,7 +161,7 @@ Library, downloads, review and jobs:
 - `POST /api/review/{item_id}/apply` - apply a review item's proposed value or chosen duplicate copy (admin).
 - `POST /api/review/{item_id}/dismiss` - dismiss a review item (admin).
 - `GET /api/approvals` - pending artist and download approvals (admin).
-- `POST /api/approvals/{approval_id}/{action}` - `approve` or `reject` a pending approval (admin).
+- `POST /api/approvals/{approval_id}/{action}` - `approve` or `reject` a pending approval (admin); approving applies any pending library artist link plus the chosen policy and release types, and rejecting changes nothing.
 
 Calendar and notifications:
 

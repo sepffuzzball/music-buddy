@@ -50,9 +50,9 @@ Assumptions
 Users, identity and multi-user model
 People sign in with Plex, so their app account and their listening history share one identity from day one; TIDAL is linked separately, per person and once for downloads.
 Sign-in
-• USR-01 Sign in with Plex (plex.tv PIN/OAuth flow) is the primary login. It stores the Plex account ID, which is the same ID Plex webhooks and play history carry.
+• USR-01 Sign in with Plex (plex.tv PIN/OAuth flow) is the primary login. It stores the numeric plex.tv account ID, not the server-local account ID that Plex webhooks and play history carry (INT-06). Plex account sync provisions listening-only profiles (USR-10).
 • USR-02 Generic OIDC (Authentik, Authelia, Keycloak) stays optional. With Pangolin in front, MusicBuddy can instead trust Pangolin’s forwarded Remote-User and Remote-Email headers, which Pangolin sends only for SSO sessions, and only from the Pangolin connector’s IPs. Either identity is linked to a Plex account on first login.
-• USR-03 Bootstrap admin: a local admin created from env vars on first start, disabled once a Plex admin exists.
+• USR-03 Bootstrap admin: a local admin created from env vars on first start, disabled permanently with its sessions revoked once an admin Plex account (`PLEX_ADMIN_IDS`) completes a successful Plex sign-in. Plex account sync alone does not disable it.
 Roles
 Role	Can do
 Admin	All settings, the TIDAL download account, quotas, approvals, every user’s data
@@ -71,6 +71,7 @@ The download account
 Visibility
 • USR-08 Members see their own history, stats and recommendations, plus a household view. Admins see everyone’s.
 • USR-09 The library, monitored artists and calendar are shared by the whole household.
+• USR-10 Admin-granted Plex login. Plex account sync provisions listening-only profiles for household and server-shared Plex identities plus the verified owner, even before a person first signs in. Login is default-deny: an admin grants or revokes member Plex login on the Users page (`PATCH /api/users/{id}` with `plex_login_granted`). Revoking clears the member’s sessions and stored Plex token but keeps their profile, listens and recommendations. Grants persist independently of Plex shares and are removed explicitly when no longer wanted. Profiles of people who stop sharing remain; their discovery weight fades as they stop playing. `PLEX_ADMIN_IDS` and `PLEX_MEMBER_IDS` remain configuration-managed and are not editable on Users; only `PLEX_ADMIN_IDS` grants admin, and configured accounts apply regardless of Users grants. Existing profiles and their manual links are preserved by sync, and first grant login keeps their theme, quotas and manual links while refreshing the Plex name, token and effective role.
 Architecture and tech stack
 One container image runs as two Deployments, a web/API pod and a worker pod, sharing PostgreSQL for state, the job queue and rate limits. Plex and Music Assistant keep playing the music; MusicBuddy listens, fetches and files.
 [widget]
@@ -98,8 +99,8 @@ TIDAL
 • INT-04 Provider interface. All TIDAL access sits behind a SourceProvider interface: search, artist discography, album tracks, best stream for a track, download. The session API can break when TIDAL rotates client keys (mopidy-tidal notes), so the rest of the app must not depend on its quirks.
 • INT-05 Tokens. Encrypted at rest, refreshed automatically. The UI shows each link’s status with a re-link button, and a failed refresh raises a notification.
 Plex
-• INT-06 Webhooks. Plex posts media.play, media.pause, media.resume, media.stop and media.scrobble (past 90%) as multipart JSON with the account that played. Webhooks need Plex Pass on the server owner and cover shared users too. Endpoint: POST /hooks/plex/<secret>.
-• INT-07 Known quirk. Users have reported the payload’s account ID coming through as 0 while guest access is on (Plex forum). Detect this and warn in the UI.
+• INT-06 Webhooks. Plex posts media.play, media.pause, media.resume, media.stop and media.scrobble (past 90%) as multipart JSON with the account that played. Webhooks need Plex Pass on the server owner and cover shared users too. Endpoint: POST /hooks/plex/<secret>. The payload’s Account.id is server-local (owner = 1), not the numeric plex.tv account ID. Plex account sync matches server-local accounts to plex.tv identities by unique name or username (owner via the verified server owner), provisions listening-only profiles, attributes earlier plays for existing unambiguous mappings, preserves manual links, and leaves ambiguous names unmapped with a warning; a unique but wrong name match attributes plays to that profile until an admin corrects it in Settings > Plex accounts, where manual mappings win and are kept (USR-01, USR-10).
+• INT-07 Known quirk. Users have reported the payload’s account ID coming through as 0 while guest access is on (Plex forum). Detect this and warn in the UI; MusicBuddy never auto-maps or creates a guest user for account 0, but an admin may map it manually in Settings > Plex accounts and that mapping is preserved.
 • INT-08 History polling. Poll the server’s play history every 10 minutes and on startup, to back-fill missed webhooks and to work without Plex Pass. Dedupe against webhook plays.
 • INT-09 Library link. Map Plex track ratingKey to file path and MusicBuddy track. After an import, request a partial scan of just the album folder, then confirm Plex picked it up.
 • INT-10 Use python-plexapi.
@@ -109,7 +110,7 @@ Music Assistant
 MusicBrainz and Cover Art Archive
 • INT-13 Canonical IDs. Artist, release-group, release, recording and track MBIDs are written into tags. Lookups go by ISRC and UPC from TIDAL first, then by name and duration.
 • INT-14 Release dates. Release-groups with future dates feed the calendar.
-• INT-15 Limits. Stay at or under 1 request per second per IP and send a descriptive User-Agent such as MusicBuddy/<version> ( https://github.com/sepffuzzball/musicbuddy ); going over gets HTTP 503s and can block the IP (rate limiting). Cache responses by MBID.
+• INT-15 Limits. Stay at or under 1 request per second per IP and send a descriptive User-Agent such as MusicBuddy/<version> ( https://github.com/sepffuzzball/musicbuddy ); going over gets HTTP 503s and can block the IP (rate limiting). Each HTTP attempt, including retries, takes a limiter slot. Cache responses by MBID.
 ListenBrainz and Last.fm
 • INT-16 Similar artists. The ListenBrainz Labs similar-artists dataset by artist MBID is the main source. Some ListenBrainz endpoints now require an auth token (MetaBrainz blog), so store an app-level token.
 • INT-17 Last.fm artist.getSimilar and artist tags, with an API key, as a second source. TIDAL’s own similar-artists data is a third.
@@ -119,12 +120,12 @@ AcoustID (optional)
 Library, metadata and downloads
 Every file in the library should be the best lossless, explicit version TIDAL offers, carry MusicBrainz IDs, and sit where Plex expects it. Audio is remuxed, never re-encoded from a lossy source.
 Library management
-• LIB-01 Import. Scan the library path, read tags, and group files into artists and albums. Match to MBIDs in this order: existing MBID tags, ISRC via TIDAL, AcoustID fingerprint, then name plus duration. Store a match confidence; anything below the threshold goes to a review queue.
-• LIB-02 Monitored artists. Each artist is monitored or not, with a policy: all releases, albums only, albums and EPs, or future releases only. Release types (album, EP, single, live, compilation, remix) are toggles; default is album, EP and single.
+• LIB-01 Import. Scan the library path, read tags, and group files into artists and albums. Match to MBIDs in this order: existing MBID tags, ISRC via TIDAL, AcoustID fingerprint, then name plus duration. Store a match confidence; anything below the threshold goes to a review queue. Oversize identifiers in tags are rejected for matching rather than truncated; raw tag values are retained in stored metadata, long display names are bounded with a deterministic suffix so distinct values do not collide, with a job warning, and oversized numeric tags (track and disc numbers, year) are ignored.
+• LIB-02 Monitored artists. Each artist is monitored or not, with a policy: all releases, albums only, albums and EPs, or future releases only. Release types (album, EP, single, live, compilation, remix) are toggles; default is album, EP and single. The Add dialog (from Search TIDAL or global search) chooses the policy and release types up front, and `POST /api/library/artists` accepts optional `policy` and `release_types`. MusicBuddy looks up the artist’s name from TIDAL itself; the name sent by the browser is not trusted for linking. Adding a TIDAL artist whose name matches exactly one library artist that has no TIDAL ID links to that library artist instead of creating a duplicate; several unlinked same-name matches return 409 asking the admin to resolve the choice. For a member whose adds need approval, linking to an existing library artist and the chosen policy and release types apply only when an admin approves; rejecting changes nothing.
 • LIB-03 Wanted list. For each monitored artist, compare the TIDAL discography with the library and list what is missing.
 • LIB-04 Quality upgrades. Flag lossy or lower-resolution files where TIDAL has better, and queue replacements. Replaced files go to a recycle folder for 14 days.
 • LIB-05 Duplicates. Detect the same recording across editions by ISRC and MBID, and resolve by policy.
-• LIB-06 Manual actions. Search TIDAL; add an artist or album; download, re-tag, re-match or delete (to the recycle folder).
+• LIB-06 Manual actions. Search TIDAL and use global search (Cmd/Ctrl+K), which also lists TIDAL artists not yet monitored and opens the Add dialog; it requires the linked TIDAL download account and is silently omitted otherwise. Add an artist or album; download, re-tag, re-match or delete (to the recycle folder). Import review offers Match, Ignore and Move to recycle (admin): Match (`PATCH /api/library/review/{id}`) and Ignore (`POST /api/library/review/{id}/ignore`) persist for the same track across re-import, and Ignore leaves the file in place. Move to recycle looks up the current file (`GET /api/library/review/{id}/file`) and confirms `POST /api/library/review/{id}/recycle` with the shown `{path, version}`, moving that one file into the configured recycle retention; restore it manually before purge. If the file is swapped during the move, MusicBuddy restores it or leaves a recycle entry marked `conflict` for manual review and does not remove the track. Listeners keep their plays when a track is recycled or ignored.
 • LIB-07 Path template. Configurable; default {albumartist}/{album} ({year})/{disc}-{track:02} - {title}.flac, with the disc prefix only on multi-disc releases.
 Picking a version
 When TIDAL has several versions of a release, pick one per these rules, in order:
@@ -147,7 +148,7 @@ Download pipeline
 Metadata sync
 • META-01 Drift check. On a schedule, compare each album’s tags with TIDAL and MusicBrainz: titles, track numbers, artwork, explicit flags, IDs.
 • META-02 Authority. MusicBrainz is the source of truth for IDs and release structure; TIDAL for availability, quality and explicit flags. Artwork comes from TIDAL first, Cover Art Archive second. All three are settings.
-• META-03 Fix or review. Fields set to auto-fix are corrected in place; the rest go to a review list.
+• META-03 Fix or review. Fields set to auto-fix are corrected in place; the rest go to a review list. Metadata verify stops MusicBrainz release lookups for the rest of a run after 5 consecutive MusicBrainz request failures (outages such as repeated 5xx or timeouts) and records a job warning; a “not found” answer is a normal response and resets the count. This is not a job failure.
 Player compatibility
 • CMP-01 Output plays in Plexamp and Music Assistant: FLAC, native sample rate and bit depth kept.
 • CMP-02 Compilations get ALBUMARTIST=Various Artists and COMPILATION=1 so Plex groups them as one album.
@@ -193,7 +194,7 @@ Recycle purge	Daily	Deletes recycled files older than 14 days
 • JOB-01 One scheduler leader at a time, chosen with a Postgres advisory lock.
 • JOB-02 Jobs are idempotent and safe to retry; a restart resumes rather than repeats.
 • JOB-03 Quiet hours: a time window during which downloads pause (metadata jobs keep running).
-• JOB-04 Every job’s runs, durations and errors are visible in a Jobs page.
+• JOB-04 Every job’s runs, durations and errors are visible in a Jobs page. The page pages 25 jobs at a time, filters by job type, shows attempts chronologically (with a manual retry restarting the attempt count while clearing that job’s previous warnings and keeping its other state) and expands multiple warnings. `GET /api/jobs` accepts optional `kind`, `limit` (1-100) and `offset` (0 or more) and returns `total` plus `kinds` scoped to the caller’s visible jobs. The scheduler prunes the oldest done/cancelled jobs by finish time to the latest 1000 globally in batches, always keeping cancelled downloads (they may be needed to recover partially replaced albums); failed, rejected, active, waiting-approval and recovery jobs are never pruned, and a pruned job’s runs cascade. Cleanup runs at most every 10 minutes. The download history list and 24-hour job metrics reflect the retained jobs.
 Rate limits
 • RATE-01 Shared limiter. A token bucket per host, stored in Postgres so web and worker pods share it. Defaults: MusicBrainz 1 request/s; TIDAL API 2 requests/s, burst 5; Last.fm 1 request/s; ListenBrainz follows its X-RateLimit headers.
 • RATE-02 Download concurrency. One album at a time, one track at a time (setting allows 2).
@@ -368,7 +369,8 @@ Open questions
 [ ] (2026-12-18) Recycle locking needs NFSv4 or storage with working POSIX locks; NFSv3 without lockd is unsupported. (LIB-04, ARCH-03)
 [ ] (2026-12-18) TIDAL CDN host allowlist (audio.tidal.com, resources.tidal.com) was derived from tidalapi source, not observed traffic; confirm during live testing. (INT-03)
 [ ] (2026-12-18) Plex webhook media.stop may omit viewOffset; partial plays then rely on media.scrobble and history polling. (INT-06, SCR-03)
-[ ] (2026-12-18) Plex webhook Account.id is server-local (owner = 1), not the plex.tv account id; M3 maps it via server accounts plus manual admin mapping. (USR-01, INT-06)
+[x] (2026-12-18) Plex webhook Account.id is server-local (owner = 1), not the plex.tv account id; M3 maps it via server accounts plus manual admin mapping. Resolved 2026-12-20: identities are numeric plex.tv account IDs; Plex account sync maps server accounts from home and server-shared identities plus the verified owner, preserves manual links/unlinks, and attributes prior plays for existing unambiguous mappings. (USR-01, INT-06, INT-07)
+[ ] (2026-12-20) Decided: Plex account sync auto-matches server-local accounts to plex.tv identities by unique name or username; ambiguous names stay unmapped with a warning. Because profiles are auto-created, a unique but wrong name match can attribute plays to that profile; admins correct it in Settings > Plex accounts, where manual mappings win and are kept. MusicBuddy never auto-maps guest account 0, but an admin may map it manually and that manual mapping is preserved. (USR-10, INT-06, INT-07)
 [ ] (2026-12-18) Demo album covers in frontend/public/art are copyrighted; decide before making the repo public.
 [ ] (2026-12-18) Decision (user, 2026-12-18): Now Playing is shared with the whole household; Settings explains this. (USR-08)
 [ ] (2026-12-18) Decision (user, 2026-12-18): import uploads use a shared ReadWriteMany /staging volume mounted in web and worker. (SCR-01, ARCH-03)
@@ -383,7 +385,7 @@ Open questions
 [ ] (2026-12-18) An auto-add pick that hits an artist identity conflict at write time still used a prefetch slot, so that night's run may add fewer than the weekly cap; the stored cap count stays correct. (DIS-07)
 [ ] (2026-12-18) The Discover page recognizes the "TIDAL isn't connected" 409 by its text; a machine-readable error code would be sturdier. Revisit in M5. (DIS-06)
 [ ] (2026-12-18) Artist identity conflicts (MBID and TIDAL id on different library rows) need an admin merge tool; until then Add/Grab return 409. (DIS-06, LIB)
-[ ] (2026-12-18) Recycle folder has no Restore button; files are restored manually from .recycle (documented in the user guide). (LIB-04)
+[ ] (2026-12-18) Recycle folder has no Restore button; files are restored manually from .recycle (documented in the user guide). (LIB-04, LIB-06)
 [ ] (2026-12-19) Decided: one flat theme list of 10 values (system, light, dark, tokyo-night, tokyo-night-storm, tokyo-night-day, catppuccin-latte/frappe/macchiato/mocha). (UI-05)
 [ ] (2026-12-19) Decided: duplicates default to Review; keep_best is optional and never auto-resolves ambiguous or compilation groups. (LIB-05)
 [ ] (2026-12-19) Decided: metadata autofix defaults to ids, explicit and artwork; titles and track numbers go to Review. (META-02)
@@ -394,6 +396,12 @@ Open questions
 [ ] (2026-12-19) Four one-off e2e failures seen during M4/M5 runs did not reproduce; watch for flakiness. (QA-03)
 [x] (2026-12-19) frontend/public/art demo covers: confirm they're licensed for distribution or replace them with generated art before release. Resolved 2026-12-19: replaced with original generated placeholder art before the first push. (UI)
 [ ] (2026-12-19) Stats in the viewer's time zone (tz param) are slower than UTC: household all-time at 1M listens is ~310 ms p95 over a few years of history and ~470 ms p95 over 2005-2026, under the 500 ms PERF-01 limit but with little headroom. Next step if needed: a per-hour listen rollup table maintained on every listen write path. (PERF-01, LST)
+[ ] (2026-12-20) Decided: Plex account sync provisions default-deny listening-only profiles for home/server-shared identities plus the verified owner; admins grant or revoke member login on Users; revoke clears sessions and stored Plex token but keeps profile, listens and recommendations; profiles remain after sharing stops and discovery weight fades with plays; env allowlists stay configuration-managed and only env grants admin; bootstrap is disabled by the first successful admin Plex login, not by sync. (USR-03, USR-10, INT-06)
+[ ] (2026-12-20) Decided: import rejects oversize identifiers instead of truncating, keeps raw tags in metadata, bounds long display names with a deterministic suffix, and ignores oversized numeric tags (track and disc numbers, year). (LIB-01)
+[ ] (2026-12-20) Decided: MusicBrainz throttles each HTTP attempt including retries; metadata verify stops MusicBrainz release lookups for the rest of a run after 5 consecutive MusicBrainz request failures (outages such as repeated 5xx or timeouts) and warns instead of failing the job; a not-found answer resets the count. (INT-15, META-03)
+[ ] (2026-12-20) Decided: Review Match and Ignore persist for the same track across re-import and Ignore keeps the file; Move to recycle checks the current file and confirms path and version, moves one file into the configured recycle retention, restores it or leaves a conflict entry without removing the track if the file is swapped mid-move, and restore remains manual before purge. (LIB-06)
+[ ] (2026-12-20) Decided: global Cmd/Ctrl+K search lists TIDAL artists not yet monitored when the download account is linked and opens the Add dialog; the Add dialog chooses policy and release types up front; add fetches the artist name from TIDAL for linking, links a single unlinked same-name library artist and returns 409 for several; for a member who needs approval, the link and chosen policy/release types apply only on approval, and rejecting changes nothing. (LIB-02, LIB-06)
+[ ] (2026-12-20) Decided: Jobs pages 25 per page, filters by type, shows chronological attempts and expandable warnings; manual retry clears that job's previous warnings while keeping other state. The scheduler prunes the oldest done/cancelled jobs by finish time to the latest 1000 globally in batches at most every 10 minutes, always keeps cancelled downloads for partial-replacement recovery, keeps failed/rejected/active/approval/recovery jobs, cascades runs, and history/metrics reflect retained jobs. (JOB-04)
 Decisions
 Topic	Decision	Requirement
 Download account	One shared TIDAL account does every download	USR-06

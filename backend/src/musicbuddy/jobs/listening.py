@@ -9,6 +9,7 @@ from typing import Any
 
 from sqlalchemy import and_, func, literal_column, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from musicbuddy.core.config import Settings
@@ -67,6 +68,35 @@ def _int_or_none(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _bounded_int_or_none(value: Any, *, minimum: int) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, float):
+        if not value.is_integer():
+            return None
+        parsed = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text or not text.isdigit():
+            return None
+        parsed = int(text)
+    else:
+        return None
+    if parsed < minimum:
+        return None
+    return parsed
+
+
+def _positive_int_or_none(value: Any) -> int | None:
+    return _bounded_int_or_none(value, minimum=1)
+
+
+def _server_account_int_or_none(value: Any) -> int | None:
+    return _bounded_int_or_none(value, minimum=0)
 
 
 def _clip(value: Any, limit: int = 512) -> str:
@@ -253,7 +283,7 @@ def _plex_user_map(home_users: list[dict[str, Any]]) -> dict[str, list[int]]:
     for user in home_users:
         if not isinstance(user, dict):
             continue
-        plex_id = _int_or_none(user.get("plex_account_id"))
+        plex_id = _positive_int_or_none(user.get("plex_account_id"))
         if plex_id is None:
             continue
         keys: list[str] = []
@@ -266,6 +296,45 @@ def _plex_user_map(home_users: list[dict[str, Any]]) -> dict[str, list[int]]:
             if plex_id not in bucket:
                 bucket.append(plex_id)
     return by_name
+
+
+def _plex_profile_names(
+    home_users: list[dict[str, Any]],
+    owner_plex_id: int | None,
+    owner_info: Any,
+) -> dict[int, tuple[str, str]]:
+    profiles: dict[int, tuple[str, str]] = {}
+
+    def remember(plex_id: int | None, raw_name: Any, raw_username: Any) -> None:
+        if plex_id is None:
+            return
+        name = str(raw_name).strip() if raw_name not in (None, "") else ""
+        username = (
+            str(raw_username).strip() if raw_username not in (None, "") else ""
+        )
+        current_name, current_username = profiles.get(plex_id, ("", ""))
+        profiles[plex_id] = (
+            current_name or name,
+            current_username or username,
+        )
+
+    for user in home_users or []:
+        if not isinstance(user, dict):
+            continue
+        remember(
+            _positive_int_or_none(user.get("plex_account_id")),
+            user.get("name"),
+            user.get("username"),
+        )
+    if isinstance(owner_info, dict):
+        remember(
+            owner_plex_id,
+            owner_info.get("name"),
+            owner_info.get("username"),
+        )
+    else:
+        remember(owner_plex_id, None, None)
+    return profiles
 
 
 def _handle_plex_accounts_sync(db: Session, job: Job, settings: Settings) -> None:
@@ -283,15 +352,37 @@ def _handle_plex_accounts_sync(db: Session, job: Job, settings: Settings) -> Non
         return
 
     owner_plex_id = (
-        _int_or_none(owner_info.get("plex_account_id"))
+        _positive_int_or_none(owner_info.get("plex_account_id"))
         if isinstance(owner_info, dict)
         else None
     )
+    profiles = _plex_profile_names(home_users or [], owner_plex_id, owner_info)
+    for plex_id in sorted(profiles):
+        name, username = profiles[plex_id]
+        display_name = name or username or str(plex_id)
+        stmt = (
+            pg_insert(User)
+            .values(
+                name=_clip(display_name, 255),
+                role="member",
+                theme="system",
+                auth_source="plex",
+                username=None,
+                password_hash=None,
+                plex_account_id=plex_id,
+                plex_token_encrypted=None,
+                disabled=False,
+            )
+            .on_conflict_do_nothing(index_elements=[User.plex_account_id])
+        )
+        db.execute(stmt)
+    db.commit()
+
     users_by_name = _plex_user_map(home_users or [])
     for entry in system_accounts or []:
         if not isinstance(entry, dict):
             continue
-        server_account_id = _int_or_none(entry.get("id"))
+        server_account_id = _server_account_int_or_none(entry.get("id"))
         if server_account_id is None:
             continue
         name = str(entry.get("name") or "").strip() or str(server_account_id)
@@ -319,6 +410,10 @@ def _handle_plex_accounts_sync(db: Session, job: Job, settings: Settings) -> Non
             if account.user_id is not None:
                 db.commit()
                 continue
+        if server_account_id == 0:
+            account.plex_account_id = None
+            db.commit()
+            continue
         if server_account_id == 1:
             plex_account_id = owner_plex_id
         else:
@@ -343,7 +438,10 @@ def _handle_plex_accounts_sync(db: Session, job: Job, settings: Settings) -> Non
         if plex_account_id is not None:
             user = db.scalars(
                 select(User)
-                .where(User.plex_account_id == plex_account_id)
+                .where(
+                    User.plex_account_id == plex_account_id,
+                    User.disabled.is_(False),
+                )
                 .order_by(User.id)
             ).first()
             if user is not None:

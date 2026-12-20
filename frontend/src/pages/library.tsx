@@ -4,10 +4,13 @@ import {
   Check,
   Disc3,
   ExternalLink,
+  EyeOff,
   FileSearch,
   ListFilter,
   ListTodo,
   MicVocal,
+  RotateCw,
+  Trash2,
 } from "lucide-react"
 
 import { useCurrentUser } from "@/api"
@@ -22,6 +25,16 @@ import {
   SearchTidalButton,
 } from "@/components/library-actions"
 import { PageHeader } from "@/components/page-header"
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -44,11 +57,16 @@ import { MetadataReview } from "@/components/metadata-review"
 import { MonitorControl } from "@/components/monitor-dialog"
 import type { Album, ArtistSummary, ReviewItem } from "@/demo"
 import {
+  errorMessage,
   useDebounced,
+  useIgnoreReview,
   useLibraryPages,
+  useRecycleReview,
   useResolveReview,
+  useReviewActionPending,
+  useReviewFile,
 } from "@/hooks/use-library"
-import { useWanted } from "@/hooks/use-monitoring"
+import { useServerSettings, useWanted } from "@/hooks/use-monitoring"
 import { useReviewCounts } from "@/hooks/use-review"
 import { libraryContent, parseMbid, policyLabel, yearOf } from "@/lib/library"
 import { releaseTypeLabel, wantedStatus } from "@/lib/monitoring"
@@ -304,14 +322,157 @@ function WantedTable({ q }: { q: string }) {
   )
 }
 
+/**
+ * Confirms moving one review track's file to the recycle folder. The file's
+ * path is looked up fresh each time the dialog opens; confirming is only
+ * possible once that lookup succeeded, and sends exactly what was shown.
+ */
+function RecycleReviewDialog({
+  item,
+  label,
+  busy,
+}: {
+  item: ReviewItem
+  label: string
+  /** Another import-match action is in flight. */
+  busy: boolean
+}) {
+  const [open, setOpen] = React.useState(false)
+  const preview = useReviewFile()
+  const recycle = useRecycleReview()
+  const settings = useServerSettings(open)
+  const recycleDays = settings.data?.recycle_days
+  const file = preview.isSuccess ? preview.data : undefined
+  const { mutate: lookUp, reset } = preview
+
+  const look = React.useCallback(() => {
+    reset()
+    lookUp(item.id)
+  }, [item.id, lookUp, reset])
+
+  const retention =
+    recycleDays === undefined
+      ? "for the retention period set in Settings, then it's deleted for good"
+      : recycleDays === 0
+        ? "and is deleted for good at the next recycle purge"
+        : `for ${recycleDays} ${recycleDays === 1 ? "day" : "days"}, then it's deleted for good`
+
+  return (
+    <AlertDialog
+      open={open}
+      onOpenChange={(next) => {
+        // Stay open while the move is in flight; it can't be called back.
+        if (recycle.isPending) return
+        setOpen(next)
+        if (next) look()
+        else reset()
+      }}
+    >
+      <AlertDialogTrigger asChild>
+        <Button
+          type="button"
+          variant="destructive"
+          disabled={busy}
+          aria-label={`Move ${label} to recycle`}
+        >
+          <Trash2 data-icon="inline-start" />
+          Move to recycle
+        </Button>
+      </AlertDialogTrigger>
+      <AlertDialogContent className="data-[size=default]:sm:max-w-lg">
+        <AlertDialogHeader>
+          <AlertDialogTitle>
+            Move this file to the recycle folder?
+          </AlertDialogTitle>
+          <AlertDialogDescription>
+            The file below moves to the recycle folder {retention}. Until then
+            you can restore it from there. The track leaves the library and this
+            list.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <dl className="flex min-w-0 flex-col gap-3 text-sm">
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <dt className="text-xs text-muted-foreground">Track</dt>
+            <dd className="font-medium break-words">
+              {label}
+              <span className="block text-xs font-normal text-muted-foreground">
+                Best guess: {item.album}
+              </span>
+            </dd>
+          </div>
+          <div className="flex min-w-0 flex-col gap-1">
+            <dt className="text-xs text-muted-foreground">
+              File, in the library folder
+            </dt>
+            <dd aria-live="polite" aria-busy={preview.isPending || undefined}>
+              {file ? (
+                <code className="block rounded-md bg-muted px-2.5 py-2 font-mono text-xs break-all whitespace-pre-wrap">
+                  {file.path}
+                </code>
+              ) : preview.isError ? (
+                <div className="flex flex-col items-start gap-2">
+                  <p role="alert" className="text-sm text-destructive">
+                    Couldn't find the file: {errorMessage(preview.error)}
+                  </p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={look}
+                  >
+                    <RotateCw data-icon="inline-start" />
+                    Try again
+                  </Button>
+                </div>
+              ) : (
+                <span className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <Spinner />
+                  Looking up the file…
+                </span>
+              )}
+            </dd>
+          </div>
+        </dl>
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={recycle.isPending}>
+            Cancel
+          </AlertDialogCancel>
+          <Button
+            type="button"
+            variant="destructive"
+            disabled={!file || busy}
+            onClick={() => {
+              if (!file) return
+              recycle.mutate(
+                { id: item.id, file, label },
+                {
+                  onSuccess: () => setOpen(false),
+                  // The file may have changed: look again before another go.
+                  onError: look,
+                }
+              )
+            }}
+          >
+            {recycle.isPending && <Spinner data-icon="inline-start" />}
+            Move file to recycle
+          </Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  )
+}
+
 function ReviewRow({ item, admin }: { item: ReviewItem; admin: boolean }) {
   const resolve = useResolveReview()
+  const ignore = useIgnoreReview()
+  const busy = useReviewActionPending()
   const [value, setValue] = React.useState("")
   const [touched, setTouched] = React.useState(false)
   const mbid = parseMbid(value)
   const invalid = touched && value.trim() !== "" && !mbid
   const inputId = `mbid-${item.id}`
   const errorId = `${inputId}-error`
+  const ignoreHintId = `${inputId}-ignore-hint`
   const label = `${item.artist} · ${item.title}`
   const lookup = `https://musicbrainz.org/search?type=recording&query=${encodeURIComponent(
     `${item.title} ${item.artist}`
@@ -333,11 +494,11 @@ function ReviewRow({ item, admin }: { item: ReviewItem; admin: boolean }) {
       </Badge>
       {admin ? (
         <form
-          className="flex flex-col gap-1.5 lg:w-[26rem]"
+          className="flex flex-col gap-1.5 lg:w-[30rem]"
           onSubmit={(e) => {
             e.preventDefault()
             setTouched(true)
-            if (mbid) resolve.mutate({ id: item.id, mbid, label })
+            if (mbid && !busy) resolve.mutate({ id: item.id, mbid, label })
           }}
         >
           <label htmlFor={inputId} className="sr-only">
@@ -372,7 +533,7 @@ function ReviewRow({ item, admin }: { item: ReviewItem; admin: boolean }) {
             <Button
               type="submit"
               size="lg"
-              disabled={resolve.isPending || !mbid}
+              disabled={busy || !mbid}
               aria-label={`Match ${label}`}
             >
               {resolve.isPending ? (
@@ -388,6 +549,33 @@ function ReviewRow({ item, admin }: { item: ReviewItem; admin: boolean }) {
               That isn't a MusicBrainz ID. Paste the UUID or the page address.
             </p>
           )}
+          <div className="mt-1 flex flex-col gap-2 sm:flex-row sm:items-center">
+            <p
+              id={ignoreHintId}
+              className="text-xs text-muted-foreground sm:mr-auto"
+            >
+              Ignore keeps the file as it is and stops flagging it, even on a
+              re-import.
+            </p>
+            <div className="flex shrink-0 gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={busy}
+                onClick={() => ignore.mutate({ id: item.id, label })}
+                aria-label={`Ignore ${label}`}
+                aria-describedby={ignoreHintId}
+              >
+                {ignore.isPending ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <EyeOff data-icon="inline-start" />
+                )}
+                Ignore
+              </Button>
+              <RecycleReviewDialog item={item} label={label} busy={busy} />
+            </div>
+          </div>
         </form>
       ) : (
         <p className="text-xs text-muted-foreground lg:w-48 lg:text-right">
@@ -588,7 +776,8 @@ export function LibraryPage() {
                 </div>
                 <p className="text-sm text-muted-foreground">
                   Files matched with low confidence during import. Paste the
-                  right MusicBrainz ID to match them.
+                  right MusicBrainz ID to match them, ignore them, or move the
+                  file to the recycle folder.
                 </p>
               </div>
             )}

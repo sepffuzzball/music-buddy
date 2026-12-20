@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 from mutagen.flac import FLAC, Picture
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from musicbuddy.core import artwork, recycle, settings_store
@@ -434,6 +434,645 @@ def test_import_scan_is_offline_idempotent_and_reviews_missing_mbids(
             assert (count_artists, count_albums, count_tracks) == (1, 1, 3)
 
 
+
+
+def test_import_handles_long_multi_value_isrc_and_continues_to_next_file(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library_root = tmp_path / "library"
+    long_one = "USAAA2400001" + "X" * 40
+    long_two = "USAAA2400002" + "Y" * 40
+    base_tags: dict[str, Any] = {
+        "ALBUMARTIST": "Overflow Artist",
+        "ARTIST": "Overflow Artist",
+        "ALBUM": "Overflow Album",
+    }
+    write_flac(
+        library_root / "Overflow Artist" / "Overflow Album" / "01 - Bad ISRC.flac",
+        {
+            **base_tags,
+            "TITLE": "Bad ISRC",
+            "TRACKNUMBER": "1",
+            "ISRC": [long_one, long_two],
+        },
+    )
+    write_flac(
+        library_root / "Overflow Artist" / "Overflow Album" / "02 - Good ISRC.flac",
+        {
+            **base_tags,
+            "TITLE": "Good ISRC",
+            "TRACKNUMBER": "2",
+            "ISRC": "USAAA2400009",
+        },
+    )
+    fake_mb = FakeMusicBrainzProvider(
+        recordings_by_isrc={"USAAA2400009": "rec-good-isrc"}
+    )
+    monkeypatch.setattr(
+        library, "musicbrainz_provider_for", lambda db, settings: fake_mb
+    )
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(tmp_path / "staging"),
+    )
+
+    with migrated_factory(fresh_db_url) as factory:
+        job_id = create_job(factory, "import", {})
+        run_job(factory, job_id, settings)
+
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None
+            assert job.progress == 100
+            tracks = db.scalars(select(Track).order_by(Track.path)).all()
+            assert len(tracks) == 2
+            bad, good = tracks
+            assert bad.title == "Bad ISRC"
+            assert bad.isrc is None
+            assert bad.mbid is None
+            assert bad.extra["metadata"]["ISRC"] == [long_one, long_two]
+            assert good.title == "Good ISRC"
+            assert good.isrc == "USAAA2400009"
+            assert good.mbid == "rec-good-isrc"
+            assert fake_mb.recording_calls[0]["isrc"] is None
+            assert fake_mb.recording_calls[1]["isrc"] == "USAAA2400009"
+            warnings = job_warnings(job)
+            oversized = [w for w in warnings if "oversized tags" in w]
+            assert len(oversized) == 1
+            assert "1 imported files" in oversized[0]
+            assert long_one not in " ".join(warnings)
+            assert long_two not in " ".join(warnings)
+
+
+def test_import_bounds_oversized_names_and_mbids_without_collisions(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library_root = tmp_path / "library"
+    long_artist = "VeryLongAlbumArtist" * 30
+    common_prefix = "CommonPrefixAlbum" * 45
+    album_a = common_prefix + " Alpha"
+    album_b = common_prefix + " Beta"
+    title_a = "LongTitleA" * 70
+    title_b = "LongTitleB" * 70
+    long_track_mbid = "t" * 70
+    long_album_mbid = "a" * 70
+    long_artist_mbid = "r" * 70
+    base_tags: dict[str, Any] = {
+        "ALBUMARTIST": long_artist,
+        "ARTIST": long_artist,
+        "MUSICBRAINZ_ALBUMARTISTID": long_artist_mbid,
+    }
+    write_flac(
+        library_root / "Oversized" / "01 - Alpha.flac",
+        {
+            **base_tags,
+            "TITLE": title_a,
+            "ALBUM": album_a,
+            "TRACKNUMBER": "1",
+            "MUSICBRAINZ_TRACKID": long_track_mbid,
+            "MUSICBRAINZ_ALBUMID": long_album_mbid,
+        },
+    )
+    write_flac(
+        library_root / "Oversized" / "02 - Beta.flac",
+        {
+            **base_tags,
+            "TITLE": title_b,
+            "ALBUM": album_b,
+            "TRACKNUMBER": "1",
+            "MUSICBRAINZ_TRACKID": long_track_mbid,
+            "MUSICBRAINZ_ALBUMID": long_album_mbid,
+        },
+    )
+    fake_mb = FakeMusicBrainzProvider()
+    monkeypatch.setattr(
+        library, "musicbrainz_provider_for", lambda db, settings: fake_mb
+    )
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(tmp_path / "staging"),
+    )
+
+    with migrated_factory(fresh_db_url) as factory:
+        job_id = create_job(factory, "import", {})
+        run_job(factory, job_id, settings)
+
+        with factory() as db:
+            artist = db.scalar(select(Artist))
+            assert artist is not None
+            artist_digest = hashlib.sha256(long_artist.encode("utf-8")).hexdigest()[:16]
+            assert len(artist.name) <= 255
+            assert artist.name == f"{long_artist[: 255 - len(artist_digest) - 3]} [{artist_digest}]"
+            assert artist.mbid is None
+
+            albums = db.scalars(select(Album).order_by(Album.id)).all()
+            assert len(albums) == 2
+            album_titles = {album.title for album in albums}
+            assert len(album_titles) == 2
+            for original in (album_a, album_b):
+                digest = hashlib.sha256(original.encode("utf-8")).hexdigest()[:16]
+                bounded = f"{original[: 512 - len(digest) - 3]} [{digest}]"
+                assert len(bounded) <= 512
+                assert bounded in album_titles
+                assert original not in album_titles
+
+            tracks = db.scalars(select(Track).order_by(Track.path)).all()
+            assert len(tracks) == 2
+            for track, original_album, original_title in (
+                (tracks[0], album_a, title_a),
+                (tracks[1], album_b, title_b),
+            ):
+                album_digest = hashlib.sha256(original_album.encode("utf-8")).hexdigest()[:16]
+                title_digest = hashlib.sha256(original_title.encode("utf-8")).hexdigest()[:16]
+                assert len(track.title) <= 512
+                assert f"[{title_digest}]" in track.title
+                assert track.mbid is None
+                assert track.extra["metadata"]["TITLE"] == [original_title]
+                assert track.extra["metadata"]["ALBUM"] == [original_album]
+                assert track.extra["metadata"]["ALBUMARTIST"] == [long_artist]
+                assert track.extra["metadata"]["MUSICBRAINZ_TRACKID"] == [long_track_mbid]
+                assert track.extra["metadata"]["MUSICBRAINZ_ALBUMID"] == [long_album_mbid]
+                assert track.album_id in {album.id for album in albums}
+                del album_digest
+
+            for album, original in ((albums[0], album_a), (albums[1], album_b)):
+                assert album.mbid is None
+                assert album.title != original
+                assert len(album.title) <= 512
+                assert album.title.endswith(
+                    f"[{hashlib.sha256(original.encode('utf-8')).hexdigest()[:16]}]"
+                )
+
+            job = db.get(Job, job_id)
+            assert job is not None
+            warnings = [w for w in job_warnings(job) if "oversized tags" in w]
+            assert len(warnings) == 1
+            assert "2 imported files" in warnings[0]
+            joined = " ".join(job_warnings(job))
+            assert long_artist not in joined
+            assert album_a not in joined
+            assert title_a not in joined
+            assert long_track_mbid not in joined
+
+
+def test_import_takes_album_lock_before_flushing_or_writing_existing_album(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library_root = tmp_path / "library"
+    base_tags: dict[str, Any] = {
+        "ALBUMARTIST": "Lock Artist",
+        "ARTIST": "Lock Artist",
+        "ALBUM": "Lock Album",
+    }
+    existing_path = library_root / "Existing Dir" / "01 - Lock Song.flac"
+    write_flac(
+        existing_path,
+        {**base_tags, "TITLE": "Lock Song", "TRACKNUMBER": "1"},
+    )
+    fake_mb = FakeMusicBrainzProvider()
+    monkeypatch.setattr(
+        library, "musicbrainz_provider_for", lambda db, settings: fake_mb
+    )
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(tmp_path / "staging"),
+    )
+
+    with migrated_factory(fresh_db_url) as factory:
+        job_id = create_job(factory, "import", {})
+        run_job(factory, job_id, settings)
+
+        moved_path = library_root / "New Dir" / "02 - Lock Song Two.flac"
+        write_flac(
+            moved_path,
+            {**base_tags, "TITLE": "Lock Song Two", "TRACKNUMBER": "2"},
+        )
+        events: list[tuple[str, Any]] = []
+        original_album_lock = library.album_lock
+
+        def spy_album_lock(db: Session, album_dir: str) -> None:
+            events.append(("lock", album_dir))
+            original_album_lock(db, album_dir)
+
+        def before_flush(
+            session: Session, flush_context: Any, instances: Any
+        ) -> None:
+            events.append(("flush", None))
+
+        monkeypatch.setattr(library, "album_lock", spy_album_lock)
+        event.listen(Session, "before_flush", before_flush)
+        try:
+            run_job(factory, job_id, settings)
+        finally:
+            event.remove(Session, "before_flush", before_flush)
+
+        assert events
+        assert events[0] == ("lock", "Existing Dir")
+        lock_indexes = [i for i, item in enumerate(events) if item[0] == "lock"]
+        flush_indexes = [i for i, item in enumerate(events) if item[0] == "flush"]
+        assert lock_indexes
+        assert flush_indexes
+        assert all(index > lock_indexes[0] for index in flush_indexes)
+        assert [item[1] for item in events if item[0] == "lock"] == [
+            "Existing Dir",
+            "Existing Dir",
+        ]
+
+
+def test_import_bounds_huge_numeric_tags_before_int_parsing(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library_root = tmp_path / "library"
+    huge = "9" * 5000
+    track_path = library_root / "Number Artist" / "Number Album" / "01 - Song.flac"
+    write_flac(
+        track_path,
+        {
+            "ALBUMARTIST": "Number Artist",
+            "ARTIST": "Number Artist",
+            "ALBUM": "Number Album",
+            "TITLE": "Number Song",
+            "TRACKNUMBER": huge,
+            "TRACKTOTAL": huge,
+            "DISCNUMBER": huge,
+            "DISCTOTAL": huge,
+            "YEAR": huge,
+        },
+    )
+    fake_mb = FakeMusicBrainzProvider()
+    monkeypatch.setattr(
+        library, "musicbrainz_provider_for", lambda db, settings: fake_mb
+    )
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(tmp_path / "staging"),
+    )
+
+    with migrated_factory(fresh_db_url) as factory:
+        job_id = create_job(factory, "import", {})
+        run_job(factory, job_id, settings)
+
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None
+            assert job.progress == 100
+            track = db.scalar(select(Track))
+            assert track is not None
+            assert track.extra["track_number"] is None
+            assert track.extra["track_total"] is None
+            assert track.extra["disc_number"] is None
+            assert track.extra["disc_total"] is None
+            assert track.extra["metadata"]["TRACKNUMBER"] == [huge]
+            assert track.extra["metadata"]["YEAR"] == [huge]
+            album = db.scalar(select(Album))
+            assert album is not None
+            assert album.extra["year"] is None
+
+
+def test_import_preserves_explicit_admin_match_and_ignore_decisions(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library_root = tmp_path / "library"
+    base_tags: dict[str, Any] = {
+        "ALBUMARTIST": "Review Artist",
+        "ARTIST": "Review Artist",
+        "ALBUM": "Review Album",
+    }
+    matched_path = library_root / "Review Artist" / "Review Album" / "01 - Matched.flac"
+    ignored_path = library_root / "Review Artist" / "Review Album" / "02 - Ignored.flac"
+    write_flac(
+        matched_path,
+        {
+            **base_tags,
+            "TITLE": "Matched Old",
+            "TRACKNUMBER": "1",
+            "ISRC": "USREV2400001",
+        },
+    )
+    write_flac(
+        ignored_path,
+        {
+            **base_tags,
+            "TITLE": "Ignored Old",
+            "TRACKNUMBER": "2",
+            "ISRC": "USREV2400002",
+        },
+    )
+    fake_mb = FakeMusicBrainzProvider(
+        recordings_by_isrc={
+            "USREV2400001": "rec-auto-1",
+            "USREV2400002": "rec-auto-2",
+        }
+    )
+    monkeypatch.setattr(
+        library, "musicbrainz_provider_for", lambda db, settings: fake_mb
+    )
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(tmp_path / "staging"),
+    )
+
+    with migrated_factory(fresh_db_url) as factory:
+        job_id = create_job(factory, "import", {})
+        run_job(factory, job_id, settings)
+        with factory() as db:
+            tracks = db.scalars(select(Track).order_by(Track.path)).all()
+            assert [track.path for track in tracks] == [
+                matched_path.relative_to(library_root).as_posix(),
+                ignored_path.relative_to(library_root).as_posix(),
+            ]
+            matched, ignored = tracks
+            matched.mbid = "admin-matched-mbid"
+            matched.confidence = 0.91
+            matched.extra = {
+                **matched.extra,
+                "import_review": "matched",
+                "match_source": "admin_match",
+                "needs_review": True,
+                "mb_lookup": "deferred",
+            }
+            ignored.mbid = "admin-ignored-mbid"
+            ignored.confidence = 0.2
+            ignored.extra = {
+                **ignored.extra,
+                "import_review": "ignored",
+                "match_source": "name_duration",
+                "needs_review": True,
+                "mb_lookup": "deferred",
+            }
+            matched_id = matched.id
+            ignored_id = ignored.id
+            db.commit()
+
+        write_flac(
+            matched_path,
+            {
+                **base_tags,
+                "TITLE": "Matched New",
+                "TRACKNUMBER": "1",
+                "ISRC": "USNEW2400001",
+            },
+        )
+        write_flac(
+            ignored_path,
+            {
+                **base_tags,
+                "TITLE": "Ignored New",
+                "TRACKNUMBER": "2",
+                "ISRC": "USNEW2400002",
+            },
+        )
+        fake_mb.recording_calls.clear()
+
+        run_job(factory, job_id, settings)
+
+        with factory() as db:
+            assert fake_mb.recording_calls == []
+            matched = db.get(Track, matched_id)
+            ignored = db.get(Track, ignored_id)
+            assert matched is not None
+            assert ignored is not None
+            assert matched.title == "Matched New"
+            assert matched.isrc == "USNEW2400001"
+            assert matched.mbid == "admin-matched-mbid"
+            assert matched.confidence == pytest.approx(0.91)
+            assert matched.extra["match_source"] == "admin_match"
+            assert matched.extra["import_review"] == "matched"
+            assert matched.extra["needs_review"] is False
+            assert "mb_lookup" not in matched.extra
+            assert matched.extra["metadata"]["TITLE"] == ["Matched New"]
+
+            assert ignored.title == "Ignored New"
+            assert ignored.isrc == "USNEW2400002"
+            assert ignored.mbid == "admin-ignored-mbid"
+            assert ignored.confidence == pytest.approx(0.2)
+            assert ignored.extra["match_source"] == "name_duration"
+            assert ignored.extra["import_review"] == "ignored"
+            assert ignored.extra["needs_review"] is False
+            assert "mb_lookup" not in ignored.extra
+            assert ignored.extra["metadata"]["TITLE"] == ["Ignored New"]
+
+            job = db.get(Job, job_id)
+            assert job is not None
+            assert not any("were imported without" in w for w in job_warnings(job))
+
+
+def test_import_honors_admin_decision_saved_during_match(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library_root = tmp_path / "library"
+    base_tags: dict[str, Any] = {
+        "ALBUMARTIST": "Late Artist",
+        "ARTIST": "Late Artist",
+        "ALBUM": "Late Album",
+        "TITLE": "Late Song",
+        "TRACKNUMBER": "1",
+    }
+    track_path = library_root / "Late Artist" / "Late Album" / "01 - Late Song.flac"
+    write_flac(track_path, {**base_tags, "ISRC": "USLATE2400001"})
+    fake_mb = FakeMusicBrainzProvider(
+        recordings_by_isrc={"USLATE2400001": "rec-late"}
+    )
+    monkeypatch.setattr(
+        library, "musicbrainz_provider_for", lambda db, settings: fake_mb
+    )
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(tmp_path / "staging"),
+    )
+
+    with migrated_factory(fresh_db_url) as factory:
+        job_id = create_job(factory, "import", {})
+        run_job(factory, job_id, settings)
+        with factory() as db:
+            track = db.scalar(select(Track))
+            assert track is not None
+            track_id = track.id
+            assert track.extra.get("import_review") is None
+
+        class AdminDecisionDuringMatch(FakeMusicBrainzProvider):
+            def match_recording(self, **kwargs: Any) -> Any:
+                with factory() as other:
+                    row = other.get(Track, track_id)
+                    assert row is not None
+                    row.mbid = "admin-late-mbid"
+                    row.confidence = 0.3
+                    row.extra = {
+                        **row.extra,
+                        "import_review": "ignored",
+                        "match_source": "name_duration",
+                        "needs_review": True,
+                        "mb_lookup": "deferred",
+                    }
+                    other.commit()
+                return super().match_recording(**kwargs)
+
+        fake_mb = AdminDecisionDuringMatch(
+            recordings_by_isrc={"USLATE2400001": "rec-late-auto"}
+        )
+        monkeypatch.setattr(
+            library, "musicbrainz_provider_for", lambda db, settings: fake_mb
+        )
+        run_job(factory, job_id, settings)
+
+        with factory() as db:
+            track = db.get(Track, track_id)
+            assert track is not None
+            assert track.mbid == "admin-late-mbid"
+            assert track.confidence == pytest.approx(0.3)
+            assert track.extra["match_source"] == "name_duration"
+            assert track.extra["import_review"] == "ignored"
+            assert track.extra["needs_review"] is False
+            assert "mb_lookup" not in track.extra
+            assert len(fake_mb.recording_calls) == 1
+
+
+def test_import_auto_refreshes_high_confidence_track_without_explicit_marker(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library_root = tmp_path / "library"
+    track_path = library_root / "Auto Artist" / "Auto Album" / "01 - Auto.flac"
+    base_tags: dict[str, Any] = {
+        "ALBUMARTIST": "Auto Artist",
+        "ARTIST": "Auto Artist",
+        "ALBUM": "Auto Album",
+        "TITLE": "Auto Song",
+        "TRACKNUMBER": "1",
+    }
+    write_flac(track_path, {**base_tags, "ISRC": "USAUTO2400001"})
+    fake_mb = FakeMusicBrainzProvider(
+        recordings_by_isrc={"USAUTO2400001": "rec-auto-old"}
+    )
+    monkeypatch.setattr(
+        library, "musicbrainz_provider_for", lambda db, settings: fake_mb
+    )
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(tmp_path / "staging"),
+    )
+
+    with migrated_factory(fresh_db_url) as factory:
+        job_id = create_job(factory, "import", {})
+        run_job(factory, job_id, settings)
+        with factory() as db:
+            track = db.scalar(select(Track))
+            assert track is not None
+            assert track.mbid == "rec-auto-old"
+            assert track.confidence == pytest.approx(0.95)
+            assert track.extra.get("import_review") is None
+            track_id = track.id
+
+        write_flac(track_path, {**base_tags, "ISRC": "USAUTO2400002"})
+        fake_mb.recordings_by_isrc["USAUTO2400002"] = "rec-auto-new"
+        fake_mb.recording_calls.clear()
+        run_job(factory, job_id, settings)
+
+        with factory() as db:
+            track = db.get(Track, track_id)
+            assert track is not None
+            assert track.mbid == "rec-auto-new"
+            assert track.confidence == pytest.approx(0.95)
+            assert track.extra["match_source"] == "isrc"
+            assert track.isrc == "USAUTO2400002"
+            assert len(fake_mb.recording_calls) == 1
+
+
+def test_import_skips_track_removed_from_db_or_disk_during_match(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library_root = tmp_path / "library"
+    album_dir = library_root / "Remove Artist" / "Remove Album"
+    path_a = album_dir / "01 - A Song.flac"
+    base_tags: dict[str, Any] = {
+        "ALBUMARTIST": "Remove Artist",
+        "ARTIST": "Remove Artist",
+        "ALBUM": "Remove Album",
+    }
+    write_flac(
+        path_a,
+        {**base_tags, "TITLE": "A Song", "TRACKNUMBER": "1"},
+    )
+
+    class RemovingMusicBrainz(FakeMusicBrainzProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.factory: sessionmaker[Session] | None = None
+            self.removing = False
+
+        def match_recording(self, **kwargs: Any) -> Any:
+            if self.removing:
+                title = str(kwargs.get("title") or "")
+                if title == "A Song":
+                    assert self.factory is not None
+                    with self.factory() as other:
+                        for row in other.scalars(select(Track)).all():
+                            other.delete(row)
+                        other.commit()
+                elif title == "B Song":
+                    path_b.unlink(missing_ok=True)
+            return super().match_recording(**kwargs)
+
+    fake_mb = RemovingMusicBrainz()
+    monkeypatch.setattr(
+        library, "musicbrainz_provider_for", lambda db, settings: fake_mb
+    )
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(tmp_path / "staging"),
+    )
+
+    with migrated_factory(fresh_db_url) as factory:
+        fake_mb.factory = factory
+        job_id = create_job(factory, "import", {})
+        run_job(factory, job_id, settings)
+        with factory() as db:
+            assert db.scalar(select(func.count(Track.id))) == 1
+
+        path_b = album_dir / "02 - B Song.flac"
+        write_flac(
+            path_b,
+            {**base_tags, "TITLE": "B Song", "TRACKNUMBER": "2"},
+        )
+        fake_mb.removing = True
+        run_job(factory, job_id, settings)
+
+        with factory() as db:
+            assert db.scalar(select(func.count(Track.id))) == 0
+            job = db.get(Job, job_id)
+            assert job is not None
+            assert job.progress == 100
 
 
 def test_import_defers_mbids_when_musicbrainz_unavailable_and_fills_on_reimport(

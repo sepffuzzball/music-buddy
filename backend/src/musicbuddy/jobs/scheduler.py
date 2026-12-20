@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, tzinfo
+from time import monotonic
 from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter
-from sqlalchemy import insert, or_, select
+from sqlalchemy import bindparam, insert, or_, select, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
@@ -18,9 +21,60 @@ from musicbuddy.core.settings_store import load as load_settings
 from musicbuddy.db.listening import RelayOutbox
 from musicbuddy.db.music import Artist, Job, Release, SchedulerRun
 from musicbuddy.jobs.dispatch import enqueue
-from musicbuddy.jobs.registry import PRIORITY
+from musicbuddy.jobs.registry import DOWNLOAD_KINDS, PRIORITY
+
+logger = logging.getLogger(__name__)
 
 SCHEDULER_LOCK_KEY = 727277
+JOB_HISTORY_RETAINED = 1000
+JOB_HISTORY_DELETE_LIMIT = 500
+JOB_HISTORY_PRUNE_INTERVAL_SECONDS = 600
+_last_job_history_prune: float | None = None
+_monotonic: Callable[[], float] = monotonic
+_PRUNE_JOB_HISTORY_SQL = text(
+    """
+    WITH ranked AS (
+        SELECT id,
+               ROW_NUMBER() OVER (
+                   ORDER BY COALESCE(finished_at, created_at) DESC, id DESC
+               ) AS rn
+        FROM jobs
+        WHERE status IN ('done', 'cancelled')
+    ),
+    victims AS (
+        SELECT j.id
+        FROM jobs AS j
+        JOIN ranked AS r ON r.id = j.id
+        WHERE r.rn > :retained
+          AND j.status IN ('done', 'cancelled')
+          AND j.claim_token IS NULL
+          AND NOT EXISTS (
+              SELECT 1
+              FROM job_runs AS run
+              WHERE run.job_id = j.id
+                AND run.finished_at IS NULL
+          )
+          AND NOT (
+              COALESCE(j.extra ->> 'upgrade_manifest_conflict', '') = 'true'
+              OR (
+                  j.kind IN :download_kinds
+                  AND (
+                      j.status = 'cancelled'
+                      OR COALESCE(j.extra ->> 'phase', '') = 'published'
+                  )
+              )
+          )
+        ORDER BY COALESCE(j.finished_at, j.created_at) ASC, j.id ASC
+        LIMIT :limit
+        FOR UPDATE OF j SKIP LOCKED
+    )
+    DELETE FROM jobs AS victim
+    USING victims
+    WHERE victim.id = victims.id
+      AND victim.status IN ('done', 'cancelled')
+    RETURNING victim.id
+    """
+).bindparams(bindparam("download_kinds", expanding=True))
 SKIPPED_SCHEDULES: frozenset[str] = frozenset()
 SUPPORTED_SCHEDULES = frozenset(
     {
@@ -364,6 +418,52 @@ def _enqueue_relay_listens(db: Session, now_utc: datetime) -> None:
         enqueue(db, "relay_listens", None, {}, priority=PRIORITY["backfill"])
 
 
+def prune_job_history(db: Session) -> int:
+    """Delete old done/cancelled jobs beyond the retention cap, in its own transaction."""
+    try:
+        deleted = len(
+            db.execute(
+                _PRUNE_JOB_HISTORY_SQL,
+                {
+                    "retained": JOB_HISTORY_RETAINED,
+                    "limit": JOB_HISTORY_DELETE_LIMIT,
+                    "download_kinds": sorted(DOWNLOAD_KINDS),
+                },
+            )
+            .scalars()
+            .all()
+        )
+        db.commit()
+        db.expire_all()
+    except Exception:
+        db.rollback()
+        raise
+    return deleted
+
+
+def reset_job_history_prune_cadence() -> None:
+    """Reset the job history pruning cadence timer (for tests)."""
+    global _last_job_history_prune
+    _last_job_history_prune = None
+
+
+def _prune_job_history_if_due(db: Session) -> None:
+    global _last_job_history_prune
+    now_monotonic = _monotonic()
+    if (
+        _last_job_history_prune is not None
+        and now_monotonic - _last_job_history_prune
+        < JOB_HISTORY_PRUNE_INTERVAL_SECONDS
+    ):
+        return
+    _last_job_history_prune = now_monotonic
+    try:
+        prune_job_history(db)
+    except Exception:
+        logger.exception("Failed to prune job history")
+        db.rollback()
+
+
 def tick(db: Session, settings: Settings, now: datetime) -> list[str]:
     """Fire every schedule that is due once, spreading artists across weekdays."""
     del settings
@@ -424,12 +524,18 @@ def tick(db: Session, settings: Settings, now: datetime) -> list[str]:
     _enqueue_availability_checks(db, now_utc)
     _enqueue_relay_listens(db, now_utc)
     db.commit()
+    _prune_job_history_if_due(db)
     return fired
 
 
 __all__ = [
+    "JOB_HISTORY_DELETE_LIMIT",
+    "JOB_HISTORY_PRUNE_INTERVAL_SECONDS",
+    "JOB_HISTORY_RETAINED",
     "SCHEDULER_LOCK_KEY",
     "holds_leader_lock",
+    "prune_job_history",
+    "reset_job_history_prune_cadence",
     "tick",
     "try_become_leader",
 ]

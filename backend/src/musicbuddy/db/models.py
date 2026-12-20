@@ -39,6 +39,9 @@ class User(Base):
     needs_approval: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
+    plex_login_granted: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     quota_artists_week: Mapped[int | None] = mapped_column(Integer, nullable=True)
     quota_gb_week: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(

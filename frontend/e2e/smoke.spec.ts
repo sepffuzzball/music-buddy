@@ -233,3 +233,28 @@ test("mobile navigation drawer", async ({ page, isMobile }) => {
   await expect(heading(page, "Downloads")).toBeVisible()
   await expect(page.getByRole("link", { name: "Downloads" })).toBeHidden()
 })
+
+test("jobs show the type filter and pager, or an empty state", async ({
+  page,
+}) => {
+  await seed(page, "light")
+  await page.goto("/jobs")
+  await expect(page.getByRole("combobox", { name: "Job type" })).toHaveText(
+    "All types"
+  )
+  await expect(page.getByTestId("jobs-range")).toHaveText(/^1–\d+ of \d+$/)
+  await expect(
+    page.getByRole("navigation", { name: "Job pages" })
+  ).toBeVisible()
+
+  await page.context().clearCookies()
+  const empty = await page.context().newPage()
+  await seed(empty, "dark", "empty")
+  await empty.goto("/jobs")
+  await expect(empty.getByText("No jobs yet")).toBeVisible()
+  await expect(empty.getByRole("combobox", { name: "Job type" })).toHaveCount(0)
+  await expect(
+    empty.getByRole("navigation", { name: "Job pages" })
+  ).toHaveCount(0)
+  await empty.close()
+})

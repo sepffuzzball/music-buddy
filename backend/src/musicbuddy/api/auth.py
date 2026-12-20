@@ -9,12 +9,13 @@ from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-from typing import cast
+from typing import Literal, cast
 from urllib.parse import quote, urlencode, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from sqlalchemy import delete, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from musicbuddy.api.schemas import (
@@ -58,6 +59,8 @@ class AdminUserOut(UserOut):
     needs_approval: bool
     quota_artists_week: int | None
     quota_gb_week: int | None
+    plex_account_id: int | None
+    login_access: Literal["profile", "granted", "configured", "bootstrap"]
 
 
 class DemoState:
@@ -282,15 +285,43 @@ def public_user(user: User) -> UserOut:
     )
 
 
-def serialize_admin_user(user: User) -> AdminUserOut:
+def _positive_account_id(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _effective_role(user: User, settings: Settings) -> Role:
+    if user.auth_source != "plex":
+        return cast(Role, user.role)
+    account_id = user.plex_account_id
+    if _positive_account_id(account_id) and account_id in settings.plex_admin_id_set:
+        return "admin"
+    return "member"
+
+
+def _login_access(
+    user: User, settings: Settings
+) -> Literal["profile", "granted", "configured", "bootstrap"]:
+    if user.auth_source != "plex":
+        return "bootstrap"
+    account_id = user.plex_account_id
+    if _positive_account_id(account_id) and account_id in settings.plex_eligible_ids:
+        return "configured"
+    if user.plex_login_granted:
+        return "granted"
+    return "profile"
+
+
+def serialize_admin_user(user: User, settings: Settings) -> AdminUserOut:
     return AdminUserOut(
         id=user.id,
         name=user.name,
-        role=cast(Role, user.role),
+        role=_effective_role(user, settings),
         theme=cast(Theme, user.theme),
         needs_approval=bool(user.needs_approval),
         quota_artists_week=user.quota_artists_week,
         quota_gb_week=user.quota_gb_week,
+        plex_account_id=user.plex_account_id,
+        login_access=_login_access(user, settings),
     )
 
 
@@ -341,7 +372,10 @@ def resolve_session(request: Request, db: Session) -> tuple[User | None, UserSes
         admin_ids = settings.plex_admin_id_set
         eligible_ids = settings.plex_eligible_ids
         account_id = user.plex_account_id
-        if account_id is None or account_id not in eligible_ids:
+        allowed = _positive_account_id(account_id) and (
+            account_id in eligible_ids or bool(user.plex_login_granted)
+        )
+        if not allowed:
             db.execute(delete(UserSession).where(UserSession.user_id == user.id))
             db.commit()
             return None, None
@@ -433,12 +467,14 @@ def list_users(request: Request) -> list[AdminUserOut]:
                 needs_approval=False,
                 quota_artists_week=None,
                 quota_gb_week=None,
+                plex_account_id=None,
+                login_access="bootstrap",
             )
         ]
     with db_session(request) as db:
         _require_admin(request, db)
         users = db.scalars(select(User).where(User.disabled.is_(False)).order_by(User.id)).all()
-        return [serialize_admin_user(user) for user in users]
+        return [serialize_admin_user(user, settings) for user in users]
 
 
 @router.post(
@@ -589,8 +625,9 @@ async def plex_callback(request: Request) -> Response:
 
     admin_ids = settings.plex_admin_id_set
     eligible_ids = settings.plex_eligible_ids
-    if account.id not in eligible_ids:
+    if not _positive_account_id(account.id):
         raise HTTPException(status_code=403, detail="Plex account is not allowed")
+    env_eligible = account.id in eligible_ids
     desired_role = "admin" if account.id in admin_ids else "member"
 
     try:
@@ -599,38 +636,66 @@ async def plex_callback(request: Request) -> Response:
         raise HTTPException(status_code=500, detail="Unable to store Plex token") from exc
 
     with db_session(request) as db:
-        user = db.scalar(select(User).where(User.plex_account_id == account.id))
-        if user is None:
-            user = User(
-                name=account.username,
-                role=desired_role,
-                theme="system",
-                auth_source="plex",
-                plex_account_id=account.id,
-                plex_token_encrypted=encrypted_token,
-                disabled=False,
+        if env_eligible:
+            db.execute(
+                pg_insert(User)
+                .values(
+                    name=account.username or f"Plex {account.id}",
+                    role=desired_role,
+                    theme="system",
+                    auth_source="plex",
+                    plex_account_id=account.id,
+                    plex_token_encrypted=encrypted_token,
+                    disabled=False,
+                    needs_approval=False,
+                    plex_login_granted=False,
+                )
+                .on_conflict_do_nothing(index_elements=["plex_account_id"])
             )
-            db.add(user)
-            db.flush()
+            user = db.execute(
+                select(User)
+                .where(User.plex_account_id == account.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+            if user is None:
+                raise HTTPException(status_code=403, detail="Plex account is not allowed")
+            if user.disabled:
+                raise HTTPException(status_code=403, detail="Plex account is not allowed")
         else:
-            user.name = account.username or user.name
-            user.role = desired_role
-            user.auth_source = "plex"
-            user.plex_token_encrypted = encrypted_token
-            user.disabled = False
-            if user.theme not in (
-                "system",
-                "light",
-                "dark",
-                "tokyo-night",
-                "tokyo-night-storm",
-                "tokyo-night-day",
-                "catppuccin-latte",
-                "catppuccin-frappe",
-                "catppuccin-macchiato",
-                "catppuccin-mocha",
+            user = db.execute(
+                select(User)
+                .where(User.plex_account_id == account.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+            if (
+                user is None
+                or user.auth_source != "plex"
+                or user.disabled
+                or not user.plex_login_granted
+                or not _positive_account_id(user.plex_account_id)
             ):
-                user.theme = "system"
+                raise HTTPException(status_code=403, detail="Plex account is not allowed")
+
+        if account.username:
+            user.name = account.username
+        user.role = desired_role
+        user.auth_source = "plex"
+        user.plex_token_encrypted = encrypted_token
+        if user.theme not in (
+            "system",
+            "light",
+            "dark",
+            "tokyo-night",
+            "tokyo-night-storm",
+            "tokyo-night-day",
+            "catppuccin-latte",
+            "catppuccin-frappe",
+            "catppuccin-macchiato",
+            "catppuccin-mocha",
+        ):
+            user.theme = "system"
 
         if desired_role == "admin":
             state_row = db.execute(

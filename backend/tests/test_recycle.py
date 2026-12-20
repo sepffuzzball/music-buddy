@@ -861,3 +861,208 @@ def test_move_propagates_ebadf_directory_fsync(
         recycle.move(library, source)
 
     assert excinfo.value.errno == errno.EBADF
+
+
+def test_file_version_is_read_only_and_move_accepts_matching_version(
+    tmp_path: Path,
+) -> None:
+    library = tmp_path / "library"
+    source = _write(library / "Artist" / "Song.flac", b"audio-bytes")
+
+    version = recycle.file_version(library, source)
+
+    assert re.fullmatch(r"[0-9a-f]{64}", version)
+    assert not (library / ".recycle").exists()
+    destination = recycle.move(library, source, expected_version=version)
+    assert destination.read_bytes() == b"audio-bytes"
+    assert not source.exists()
+
+
+@pytest.mark.parametrize("replace", [True, False])
+def test_move_rejects_stale_file_version_and_keeps_new_file(
+    tmp_path: Path, replace: bool
+) -> None:
+    library = tmp_path / "library"
+    source = _write(library / "Artist" / "Song.flac", b"old-audio")
+    version = recycle.file_version(library, source)
+
+    if replace:
+        source.unlink()
+    source.write_bytes(b"new-audio-longer")
+
+    with pytest.raises(ValueError):
+        recycle.move(library, source, expected_version=version)
+
+    assert source.read_bytes() == b"new-audio-longer"
+    entries = [
+        entry
+        for entry in (library / ".recycle").iterdir()
+        if entry.name != recycle.LOCK_NAME and not entry.name.endswith(".json")
+    ]
+    assert entries == []
+
+
+def test_move_rechecks_file_version_before_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = tmp_path / "library"
+    source = _write(library / "Artist" / "Song.flac", b"old-audio")
+    version = recycle.file_version(library, source)
+    original_write = recycle._write_manifest
+
+    def write_then_replace(
+        recycle_fd: int, manifest_name: str, payload: dict[str, object]
+    ) -> None:
+        original_write(recycle_fd, manifest_name, payload)
+        if payload.get("state") == "moving":
+            source.unlink()
+            source.write_bytes(b"replacement-audio")
+
+    monkeypatch.setattr(recycle, "_write_manifest", write_then_replace)
+    with pytest.raises(ValueError):
+        recycle.move(library, source, expected_version=version)
+
+    assert source.read_bytes() == b"replacement-audio"
+    data = [
+        entry
+        for entry in (library / ".recycle").iterdir()
+        if entry.name != recycle.LOCK_NAME and not entry.name.endswith(".json")
+    ]
+    assert data == []
+
+
+def test_move_conflict_after_rename_restores_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = tmp_path / "library"
+    source = _write(library / "Artist" / "Song.flac", b"old-audio")
+    version = recycle.file_version(library, source)
+    original_rename = recycle._rename_data
+
+    def swap_then_rename(
+        parent_fd: int, name: str, recycle_fd: int, dest_name: str
+    ) -> None:
+        source.unlink()
+        source.write_bytes(b"replacement-audio")
+        original_rename(parent_fd, name, recycle_fd, dest_name)
+
+    monkeypatch.setattr(recycle, "_rename_data", swap_then_rename)
+    with pytest.raises(ValueError):
+        recycle.move(library, source, expected_version=version)
+
+    assert source.read_bytes() == b"replacement-audio"
+    entries = [
+        entry
+        for entry in (library / ".recycle").iterdir()
+        if entry.name != recycle.LOCK_NAME
+    ]
+    assert entries == []
+
+
+def test_move_conflict_after_rename_records_conflict_when_source_recreated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = tmp_path / "library"
+    source = _write(library / "Artist" / "Song.flac", b"old-audio")
+    version = recycle.file_version(library, source)
+    old_now = datetime(2026, 1, 1, tzinfo=UTC)
+    original_rename = recycle._rename_data
+
+    def swap_recreate_and_rename(
+        parent_fd: int, name: str, recycle_fd: int, dest_name: str
+    ) -> None:
+        source.unlink()
+        source.write_bytes(b"replacement-audio")
+        original_rename(parent_fd, name, recycle_fd, dest_name)
+        source.write_bytes(b"recreated-audio")
+
+    monkeypatch.setattr(recycle, "_rename_data", swap_recreate_and_rename)
+    with pytest.raises(ValueError):
+        recycle.move(library, source, expected_version=version, now=old_now)
+
+    assert source.read_bytes() == b"recreated-audio"
+    entries = list((library / ".recycle").iterdir())
+    data = [
+        entry
+        for entry in entries
+        if entry.name != recycle.LOCK_NAME and not entry.name.endswith(".json")
+    ]
+    manifests = [
+        entry
+        for entry in entries
+        if entry.name != recycle.LOCK_NAME and entry.name.endswith(".json")
+    ]
+    assert len(data) == 1
+    assert len(manifests) == 1
+    assert data[0].read_bytes() == b"replacement-audio"
+    manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
+    assert manifest["state"] == "conflict"
+
+    assert recycle.reconcile(library) == 0
+    assert data[0].is_file()
+    assert manifests[0].is_file()
+    assert recycle.purge(
+        library, 14, now=old_now + timedelta(days=30)
+    ) == 0
+    assert data[0].is_file()
+    assert manifests[0].is_file()
+
+
+def test_move_with_version_rejects_directory(tmp_path: Path) -> None:
+    library = tmp_path / "library"
+    directory = library / "Artist" / "Album"
+    directory.mkdir(parents=True)
+
+    with pytest.raises(ValueError):
+        recycle.file_version(library, directory)
+    with pytest.raises(ValueError):
+        recycle.move(library, directory, expected_version="0" * 64)
+
+    assert directory.is_dir()
+
+
+def test_file_version_rejects_symlinks_and_traversal(tmp_path: Path) -> None:
+    library = tmp_path / "library"
+    outside = tmp_path / "outside"
+    target = _write(outside / "Song.flac", b"audio")
+    _write(library / "Artist" / "Real.flac", b"audio")
+
+    link = library / "Artist" / "Link.flac"
+    link.symlink_to(target)
+    with pytest.raises(ValueError):
+        recycle.file_version(library, link)
+
+    with pytest.raises(ValueError):
+        recycle.file_version(library, target)
+    with pytest.raises(ValueError):
+        recycle.file_version(library, library / ".." / "outside" / "Song.flac")
+    with pytest.raises(ValueError):
+        recycle.file_version(library, library / ".recycle" / "old.flac")
+    with pytest.raises(ValueError):
+        recycle.file_version(library, library)
+
+    outside_dir = tmp_path / "outside-dir"
+    outside_file = _write(outside_dir / "Song.flac", b"audio")
+    (library / "Linked").symlink_to(outside_dir, target_is_directory=True)
+    with pytest.raises(OSError):
+        recycle.file_version(library, library / "Linked" / "Song.flac")
+    assert outside_file.exists()
+
+
+def test_move_with_version_keeps_op_id_idempotency(tmp_path: Path) -> None:
+    library = tmp_path / "library"
+    source = _write(library / "Artist" / "Song.flac", b"old-audio")
+    version = recycle.file_version(library, source)
+
+    destination = recycle.move(
+        library, source, op_id="op-versioned", expected_version=version
+    )
+    _write(source, b"replacement-audio")
+
+    again = recycle.move(
+        library, source, op_id="op-versioned", expected_version=version
+    )
+
+    assert again == destination
+    assert destination.read_bytes() == b"old-audio"
+    assert source.read_bytes() == b"replacement-audio"

@@ -63,6 +63,19 @@ describe("demo content", () => {
     }
   })
 
+  it("seeds a manually retried job with several warnings", () => {
+    const { jobs } = seedLibraryState("demo")
+    const sync = jobs.find((j) => j.kind === "discography_sync")!
+    // Its running try restarts at attempt 1 after the two seeded failures.
+    expect(sync.runs).toHaveLength(2)
+    expect(sync.retry_base).toBe(2)
+    expect(sync.warnings!.length).toBeGreaterThan(1)
+    for (const j of jobs) {
+      const started = (j.runs ?? []).map((r) => r.started_at)
+      expect(started).toEqual([...started].sort())
+    }
+  })
+
   it("gives every catalog album a unique id", () => {
     const ids = demoCatalog.albums.map((a) => a.id)
     expect(new Set(ids).size).toBe(ids.length)

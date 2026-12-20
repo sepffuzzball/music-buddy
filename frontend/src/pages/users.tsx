@@ -1,10 +1,32 @@
 import * as React from "react"
-import { CircleAlert, Lock, Sparkles, Users } from "lucide-react"
+import {
+  CircleAlert,
+  KeyRound,
+  Lock,
+  ShieldOff,
+  Sparkles,
+  Users,
+} from "lucide-react"
 
-import { useCurrentUser, type User, type UserPatch } from "@/api"
+import {
+  useCurrentUser,
+  type LoginAccess,
+  type User,
+  type UserPatch,
+} from "@/api"
 import { MemberDiscoveryDialog } from "@/components/discovery-settings"
 import { EmptyState } from "@/components/empty-state"
 import { PageHeader } from "@/components/page-header"
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -18,6 +40,11 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip"
 import { useHouseholdUsers, useUpdateUser } from "@/hooks/use-monitoring"
 import { initials } from "@/lib/format"
 import { fieldErrors, parseQuota } from "@/lib/monitoring"
@@ -98,21 +125,137 @@ function QuotaInput({
   )
 }
 
+const ACCESS_LABEL: Record<LoginAccess, string> = {
+  profile: "Listening only",
+  granted: "Can sign in",
+  configured: "Set by config",
+  bootstrap: "Bootstrap",
+}
+
+/** How this person signs in, if at all (Plex profiles need a grant). */
+function AccessBadge({ access }: { access: LoginAccess }) {
+  const label = ACCESS_LABEL[access]
+  if (access === "configured") {
+    return (
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Badge variant="outline" tabIndex={0} className="cursor-help">
+            {label}
+          </Badge>
+        </TooltipTrigger>
+        <TooltipContent side="top" className="max-w-64">
+          Sign-in comes from PLEX_ADMIN_IDS or PLEX_MEMBER_IDS on the server.
+          Change it there.
+        </TooltipContent>
+      </Tooltip>
+    )
+  }
+  return (
+    <Badge variant={access === "granted" ? "soft" : "outline"}>{label}</Badge>
+  )
+}
+
+/** Grant (no confirmation) or revoke (confirmed) sign-in for Plex profiles. */
+function LoginAction({
+  user,
+  pending,
+  onChange,
+}: {
+  user: User
+  pending: boolean
+  onChange: (granted: boolean, done: () => void) => void
+}) {
+  const [confirm, setConfirm] = React.useState(false)
+  if (user.login_access === "profile") {
+    return (
+      <Button
+        variant="outline"
+        className="h-10 md:h-8"
+        disabled={pending}
+        aria-label={`Grant login to ${user.name}`}
+        onClick={() => onChange(true, () => {})}
+      >
+        {pending ? (
+          <Spinner data-icon="inline-start" />
+        ) : (
+          <KeyRound data-icon="inline-start" />
+        )}
+        Grant login
+      </Button>
+    )
+  }
+  if (user.login_access !== "granted") return null
+  return (
+    <>
+      <Button
+        variant="outline"
+        className="h-10 md:h-8"
+        disabled={pending}
+        aria-label={`Revoke login for ${user.name}`}
+        onClick={() => setConfirm(true)}
+      >
+        {pending ? (
+          <Spinner data-icon="inline-start" />
+        ) : (
+          <ShieldOff data-icon="inline-start" />
+        )}
+        Revoke login
+      </Button>
+      <AlertDialog
+        open={confirm}
+        onOpenChange={(open) => !pending && setConfirm(open)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Revoke login for {user.name}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              They are signed out on every device right away and can no longer
+              sign in. Their listening history, profile and recommendations
+              stay, and you can grant login again later.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={pending}>
+              Keep access
+            </AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={pending}
+              onClick={(e) => {
+                // Stay open with a spinner until the server answers.
+                e.preventDefault()
+                onChange(false, () => setConfirm(false))
+              }}
+            >
+              {pending && <Spinner data-icon="inline-start" />}
+              Revoke login
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  )
+}
+
 function MemberRow({ user, me }: { user: User; me: number }) {
   const update = useUpdateUser()
   const [errors, setErrors] = React.useState<Record<string, string>>({})
-  const save = (patch: UserPatch) =>
+  const save = (patch: UserPatch, done?: () => void) =>
     update.mutate(
       { id: user.id, name: user.name, patch },
       {
         onSuccess: () => setErrors({}),
         onError: (e) => setErrors(fieldErrors(e)),
+        onSettled: () => done?.(),
       }
     )
   const savingField = (key: keyof UserPatch) =>
     update.isPending && update.variables?.patch[key] !== undefined
   const approvalId = `needs-approval-${user.id}`
   const [discoveryOpen, setDiscoveryOpen] = React.useState(false)
+  const access = user.login_access
+  const listeningOnly = access === "profile"
+  const loginPending = savingField("plex_login_granted")
 
   return (
     <li className="grid gap-4 rounded-xl bg-card p-4 ring-1 ring-foreground/10 md:grid-cols-[minmax(0,1fr)_auto_auto_auto_auto] md:items-center md:gap-6">
@@ -122,19 +265,31 @@ function MemberRow({ user, me }: { user: User; me: number }) {
             {initials(user.name)}
           </AvatarFallback>
         </Avatar>
-        <div className="min-w-0">
+        <div className="flex min-w-0 flex-col gap-1">
           <p className="truncate font-medium">
             {user.name}
             {user.id === me && (
               <span className="ml-2 text-xs text-muted-foreground">(you)</span>
             )}
           </p>
-          <p className="flex items-center gap-2 text-xs text-muted-foreground">
-            <Badge variant={user.role === "admin" ? "soft" : "secondary"}>
-              {user.role === "admin" ? "Admin" : "Member"}
-            </Badge>
-            <span>Theme: {themeLabel(user.theme)}</span>
-          </p>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+            {!listeningOnly && (
+              <Badge variant={user.role === "admin" ? "soft" : "secondary"}>
+                {user.role === "admin" ? "Admin" : "Member"}
+              </Badge>
+            )}
+            {access && <AccessBadge access={access} />}
+            {user.plex_account_id != null && (
+              <span
+                className="font-mono tabular-nums"
+                title="plex.tv account ID"
+              >
+                <span className="sr-only">plex.tv ID </span>
+                {user.plex_account_id}
+              </span>
+            )}
+            {!listeningOnly && <span>Theme: {themeLabel(user.theme)}</span>}
+          </div>
         </div>
       </div>
       {user.role === "admin" ? (
@@ -187,15 +342,24 @@ function MemberRow({ user, me }: { user: User; me: number }) {
           </div>
         </>
       )}
-      <Button
-        variant="outline"
-        className="h-10 md:h-8"
-        aria-label={`Discovery settings for ${user.name}`}
-        onClick={() => setDiscoveryOpen(true)}
-      >
-        <Sparkles data-icon="inline-start" />
-        Discovery
-      </Button>
+      <div className="flex flex-wrap gap-2 *:flex-1 md:flex-nowrap md:*:flex-none">
+        <Button
+          variant="outline"
+          className="h-10 md:h-8"
+          aria-label={`Discovery settings for ${user.name}`}
+          onClick={() => setDiscoveryOpen(true)}
+        >
+          <Sparkles data-icon="inline-start" />
+          Discovery
+        </Button>
+        <LoginAction
+          user={user}
+          pending={loginPending}
+          onChange={(granted, done) =>
+            save({ plex_login_granted: granted }, done)
+          }
+        />
+      </div>
       <MemberDiscoveryDialog
         user={user}
         open={discoveryOpen}
@@ -214,7 +378,7 @@ export function UsersPage() {
     <>
       <PageHeader
         title="Users"
-        description="Household members who can sign in. Everyone signs in with their own Plex account."
+        description="Everyone in the household: people who sign in with their own Plex account, and listening profiles from Plex account sync."
       />
       {!isAdmin ? (
         <EmptyState
@@ -240,7 +404,7 @@ export function UsersPage() {
         <EmptyState
           icon={Users}
           title="No users yet"
-          description="Members appear here after they sign in with Plex for the first time."
+          description="Plex account sync adds a listening profile for each person on your Plex server. Grant a profile login here to let them sign in."
         />
       ) : (
         <div className="flex flex-col gap-3">
@@ -251,6 +415,13 @@ export function UsersPage() {
             </span>
             . Weekly quotas count artists added and GB downloaded; leave blank
             for no limit. Discovery sets each person's auto-add rules.
+          </p>
+          <p className="text-sm text-muted-foreground">
+            Plex account sync adds a listening profile for everyone on your Plex
+            server, even if they never sign in here. Profiles are{" "}
+            <span className="font-medium text-foreground">listening only</span>{" "}
+            until you grant login, which gives member access. Numbers next to
+            names are plex.tv account IDs.
           </p>
           <ul className="flex flex-col gap-2" aria-label="Household members">
             {users.data.map((u) => (

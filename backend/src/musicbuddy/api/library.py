@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -11,11 +12,13 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
-from musicbuddy.api import access
+from musicbuddy.api import access, import_review, tidal
 from musicbuddy.api.auth import verify_mutation
+from musicbuddy.api.monitor import MonitorPolicy, ReleaseType
 from musicbuddy.core import approvals, quota
 from musicbuddy.core.artwork import album_cover_url, load_local_art
 from musicbuddy.core.security import utcnow
@@ -105,6 +108,8 @@ class JobOut(BaseModel):
 class JobsOut(BaseModel):
     jobs: list[JobOut]
     downloads_enabled: bool
+    total: int
+    kinds: list[str]
 
 
 class JobRunOut(BaseModel):
@@ -122,6 +127,8 @@ class JobRunsOut(BaseModel):
 class ArtistIn(BaseModel):
     tidal_id: str = Field(min_length=1, max_length=MAX_TIDAL_ID_LENGTH, pattern=r"^\d+$")
     name: str = Field(min_length=1, max_length=255)
+    policy: MonitorPolicy | None = None
+    release_types: list[ReleaseType] | None = None
 
     @field_validator("name")
     @classmethod
@@ -134,6 +141,16 @@ class ArtistIn(BaseModel):
 
 class ReviewIn(BaseModel):
     mbid: UUID
+
+
+class ReviewFileOut(BaseModel):
+    path: str
+    version: str
+
+
+class RecycleIn(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+    version: str = Field(min_length=1, max_length=128)
 
 
 class DownloadIn(BaseModel):
@@ -287,7 +304,10 @@ def get_library(
         for album, artist_name in album_rows
     ]
 
-    review_conditions: list[ColumnElement[bool]] = [Track.confidence < REVIEW_THRESHOLD]
+    review_conditions: list[ColumnElement[bool]] = [
+        Track.confidence < REVIEW_THRESHOLD,
+        import_review.visible_review_condition(),
+    ]
     if term is not None:
         review_conditions.append(
             or_(
@@ -408,12 +428,121 @@ def resolve_review(
     db: Session = Depends(access.database),
     _current: User = Depends(access.admin),
 ) -> IdOut:
-    track = db.get(Track, track_id)
-    if track is None:
-        raise HTTPException(status_code=404, detail="Track not found")
-    track.mbid = str(payload.mbid)
-    track.confidence = 1.0
+    try:
+        track = import_review.lock_review_track(db, track_id)
+        import_review.ensure_review_eligible(track)
+        import_review.apply_manual_match(track, str(payload.mbid))
+    except import_review.ReviewTrackMissing as exc:
+        raise HTTPException(
+            status_code=404, detail=import_review.TRACK_NOT_FOUND_DETAIL
+        ) from exc
+    except import_review.ReviewConflict as exc:
+        raise HTTPException(status_code=409, detail=exc.detail) from exc
     return IdOut(id=track.id)
+
+
+@router.post(
+    "/api/library/review/{track_id}/ignore",
+    response_model=IdOut,
+    dependencies=[Depends(verify_mutation)],
+)
+def ignore_review(
+    track_id: int,
+    db: Session = Depends(access.database),
+    _current: User = Depends(access.admin),
+) -> IdOut:
+    try:
+        track = import_review.lock_review_track(db, track_id)
+        import_review.ensure_review_eligible(track)
+        import_review.apply_ignore(track)
+    except import_review.ReviewTrackMissing as exc:
+        raise HTTPException(
+            status_code=404, detail=import_review.TRACK_NOT_FOUND_DETAIL
+        ) from exc
+    except import_review.ReviewConflict as exc:
+        raise HTTPException(status_code=409, detail=exc.detail) from exc
+    return IdOut(id=track.id)
+
+
+@router.get("/api/library/review/{track_id}/file", response_model=ReviewFileOut)
+def get_review_file(
+    track_id: int,
+    request: Request,
+    response: Response,
+    db: Session = Depends(access.database),
+    _current: User = Depends(access.admin),
+) -> ReviewFileOut:
+    try:
+        track = import_review.load_review_track(db, track_id)
+        import_review.ensure_review_eligible(track)
+        path, version = import_review.preview_review_file(
+            Path(request.app.state.settings.library_path), track
+        )
+    except import_review.ReviewTrackMissing as exc:
+        raise HTTPException(
+            status_code=404, detail=import_review.TRACK_NOT_FOUND_DETAIL
+        ) from exc
+    except import_review.ReviewConflict as exc:
+        raise HTTPException(status_code=409, detail=exc.detail) from exc
+    response.headers["Cache-Control"] = "no-store"
+    return ReviewFileOut(path=path, version=version)
+
+
+@router.post(
+    "/api/library/review/{track_id}/recycle",
+    response_model=IdOut,
+    dependencies=[Depends(verify_mutation)],
+)
+def recycle_review_file(
+    track_id: int,
+    payload: RecycleIn,
+    request: Request,
+    db: Session = Depends(access.database),
+    current: User = Depends(access.admin),
+) -> IdOut:
+    try:
+        track = import_review.lock_review_track(db, track_id)
+        import_review.ensure_review_eligible(track)
+        recycled_id = import_review.recycle_review_track(
+            db,
+            Path(request.app.state.settings.library_path),
+            track,
+            payload.path,
+            payload.version,
+            resolved_by=int(current.id),
+        )
+    except import_review.ReviewTrackMissing as exc:
+        raise HTTPException(
+            status_code=404, detail=import_review.TRACK_NOT_FOUND_DETAIL
+        ) from exc
+    except import_review.ReviewConflict as exc:
+        raise HTTPException(status_code=409, detail=exc.detail) from exc
+    return IdOut(id=recycled_id)
+
+
+def _canonical_artist_name(
+    request: Request, db: Session, tidal_id: str
+) -> str:
+    settings = request.app.state.settings
+    provider = tidal._source_provider(request, db, settings)
+    details = tidal._provider_operation(lambda: provider.artist_details(tidal_id))
+    if details is None:
+        raise HTTPException(status_code=404, detail="Artist not found")
+    if not isinstance(details, Mapping):
+        raise HTTPException(status_code=502, detail="TIDAL is unavailable")
+    raw_name = details.get("name")
+    name = str(raw_name).strip() if raw_name is not None else ""
+    if not name:
+        raise HTTPException(status_code=502, detail="TIDAL is unavailable")
+    return name
+
+
+def _dedupe_release_types(values: Sequence[str]) -> list[str]:
+    deduped: list[str] = []
+    for item in values:
+        if item not in deduped:
+            deduped.append(item)
+    return deduped
 
 
 @router.post(
@@ -423,29 +552,136 @@ def resolve_review(
 )
 def add_artist(
     payload: ArtistIn,
+    request: Request,
     response: Response,
     db: Session = Depends(access.database),
     current: User = Depends(access.user),
 ) -> CreatedOut:
-    existing = db.scalar(
-        select(Artist).where(Artist.tidal_id == payload.tidal_id).order_by(Artist.id).limit(1)
-    )
+    canonical_name = _canonical_artist_name(request, db, payload.tidal_id)
+    if current.role != "admin":
+        quota.lock_user(db, int(current.id))
+    approvals.lock_artist_identity(db, canonical_name, payload.tidal_id)
+
+    existing = db.execute(
+        select(Artist)
+        .where(Artist.tidal_id == payload.tidal_id)
+        .order_by(Artist.id)
+        .limit(1)
+        .with_for_update()
+    ).scalar_one_or_none()
+    target_existed = existing is not None
     if existing is not None:
         artist = existing
     else:
-        artist = Artist(
-            name=payload.name,
-            tidal_id=payload.tidal_id,
-            monitored=False,
-            policy="all",
-            owner_id=current.id,
-            extra={},
-        )
-        db.add(artist)
-        db.flush()
+        same_name = db.scalars(
+            select(Artist)
+            .where(
+                Artist.tidal_id.is_(None),
+                func.lower(func.trim(Artist.name)) == canonical_name.lower(),
+            )
+            .order_by(Artist.id)
+            .with_for_update()
+        ).all()
+        if len(same_name) == 1:
+            artist = same_name[0]
+            target_existed = True
+        elif len(same_name) > 1:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Several library artists are named {canonical_name}; "
+                    "monitor the right one from Library > Artists."
+                ),
+            )
+        else:
+            artist = Artist(
+                name=canonical_name,
+                tidal_id=payload.tidal_id,
+                monitored=False,
+                policy=payload.policy if payload.policy is not None else "all",
+                owner_id=current.id,
+                extra={},
+            )
+            if payload.release_types is not None:
+                artist.release_types = _dedupe_release_types(payload.release_types)
+            try:
+                with db.begin_nested():
+                    db.add(artist)
+                    db.flush()
+            except IntegrityError:
+                db.expire_all()
+                raced = db.execute(
+                    select(Artist)
+                    .where(Artist.tidal_id == payload.tidal_id)
+                    .order_by(Artist.id)
+                    .limit(1)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                ).scalar_one_or_none()
+                if raced is None:
+                    raise
+                artist = raced
+                target_existed = True
+            else:
+                target_existed = False
+
+    pending_member = current.role != "admin" and bool(current.needs_approval)
+    pending_details: dict[str, Any] | None = None
+    if pending_member and target_existed and not bool(artist.monitored):
+        pending_details = {
+            "link_artist_id": int(artist.id),
+            "tidal_id": payload.tidal_id,
+            "name": canonical_name,
+            "policy": payload.policy,
+            "release_types": (
+                _dedupe_release_types(payload.release_types)
+                if payload.release_types is not None
+                else None
+            ),
+        }
+    else:
+        if artist.tidal_id is None:
+            try:
+                with db.begin_nested():
+                    artist.tidal_id = payload.tidal_id
+                    db.flush()
+            except IntegrityError:
+                db.expire_all()
+                raced = db.execute(
+                    select(Artist)
+                    .where(Artist.tidal_id == payload.tidal_id)
+                    .order_by(Artist.id)
+                    .limit(1)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                ).scalar_one_or_none()
+                if raced is None:
+                    raise
+                artist = raced
+        if not bool(artist.monitored):
+            if payload.policy is not None:
+                artist.policy = payload.policy
+            if payload.release_types is not None:
+                artist.release_types = _dedupe_release_types(payload.release_types)
+        if pending_member and not bool(artist.monitored):
+            pending_details = {
+                "link_artist_id": (
+                    int(artist.id) if target_existed else None
+                ),
+                "tidal_id": payload.tidal_id,
+                "name": canonical_name,
+                "policy": payload.policy,
+                "release_types": (
+                    _dedupe_release_types(payload.release_types)
+                    if payload.release_types is not None
+                    else None
+                ),
+            }
 
     try:
-        status, identifier = approvals.request_activation(db, current, artist)
+        status, identifier = approvals.request_activation(
+            db, current, artist, pending_details
+        )
     except quota.QuotaExceeded as exc:
         raise HTTPException(
             status_code=429, detail="Weekly artist quota reached"
@@ -498,13 +734,41 @@ def request_download(
 @router.get("/api/jobs", response_model=JobsOut)
 def list_jobs(
     request: Request,
+    kind: str | None = Query(default=None, min_length=1, max_length=64, pattern=r"\S"),
+    limit: int | None = Query(default=None, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(access.database),
     current: User = Depends(access.user),
 ) -> JobsOut:
-    stmt = select(Job)
+    visibility_conditions: list[ColumnElement[bool]] = []
     if current.role != "admin":
-        stmt = stmt.where(Job.user_id == current.id)
-    stmt = stmt.order_by(Job.created_at.desc(), Job.id.desc())
+        visibility_conditions.append(Job.user_id == current.id)
+
+    kinds = sorted(
+        str(job_kind)
+        for job_kind in db.scalars(
+            select(Job.kind)
+            .where(*visibility_conditions)
+            .distinct()
+            .order_by(Job.kind)
+        ).all()
+    )
+
+    filter_conditions = list(visibility_conditions)
+    if kind is not None:
+        filter_conditions.append(Job.kind == kind)
+
+    total_raw = db.scalar(select(func.count(Job.id)).where(*filter_conditions))
+    total = int(total_raw or 0)
+
+    stmt = (
+        select(Job)
+        .where(*filter_conditions)
+        .order_by(Job.created_at.desc(), Job.id.desc())
+        .offset(offset)
+    )
+    if limit is not None:
+        stmt = stmt.limit(limit)
     jobs = db.scalars(stmt).all()
 
     tidal_ids: set[str] = set()
@@ -557,7 +821,12 @@ def list_jobs(
         )
 
     settings = request.app.state.settings
-    return JobsOut(jobs=job_items, downloads_enabled=bool(settings.downloads_enabled))
+    return JobsOut(
+        jobs=job_items,
+        downloads_enabled=bool(settings.downloads_enabled),
+        total=total,
+        kinds=kinds,
+    )
 
 
 @router.get("/api/jobs/{job_id}/runs", response_model=JobRunsOut)
@@ -575,7 +844,7 @@ def get_job_runs(
     runs = db.scalars(
         select(JobRun)
         .where(JobRun.job_id == job_id)
-        .order_by(JobRun.attempt.asc(), JobRun.id.asc())
+        .order_by(JobRun.started_at.asc(), JobRun.id.asc())
     ).all()
     return JobRunsOut(
         items=[
@@ -662,6 +931,8 @@ def change_job_state(
                 raise HTTPException(
                     status_code=429, detail="Weekly download quota reached"
                 ) from exc
+        extra = job.extra if isinstance(job.extra, dict) else {}
+        job.extra = {key: value for key, value in extra.items() if key != "warnings"}
         job.status = "queued"
         job.error = None
         job.progress = 0

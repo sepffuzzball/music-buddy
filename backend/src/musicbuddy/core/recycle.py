@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import stat
+import threading
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -28,6 +29,7 @@ _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
 _NOFOLLOW_DIR_FLAGS = _DIR_FLAGS | os.O_NOFOLLOW
 _STATE_MOVING = "moving"
 _STATE_DONE = "done"
+_STATE_CONFLICT = "conflict"
 _RENAME_NOREPLACE = 1
 _FALLBACK_LINK_ERRNOS = {
     errno.EXDEV,
@@ -39,6 +41,7 @@ _CHMOD_TOLERATED_ERRNOS = frozenset(
     {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP}
 )
 _MAX_RECYCLE_NAME_BYTES = 200
+_PROCESS_LOCK = threading.Lock()
 
 
 class RecycleConflict(RuntimeError):
@@ -112,26 +115,29 @@ def _open_recycle(root_fd: int, *, create: bool) -> int:
 
 @contextlib.contextmanager
 def _exclusive_lock(recycle_fd: int) -> Iterator[None]:
-    """Serialize recycle mutations across processes.
+    """Serialize recycle mutations across processes and local threads.
 
     ``fcntl.lockf`` uses POSIX record locks, which are honored across NFSv4
-    clients. NFSv3 mounts without ``lockd`` are unsupported.
+    clients but only serialize separate processes. The process-local lock
+    covers simultaneous requests in one web worker.
+    NFSv3 mounts without ``lockd`` are unsupported.
     """
-    fd = os.open(
-        LOCK_NAME,
-        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
-        0o644,
-        dir_fd=recycle_fd,
-    )
-    try:
-        fcntl.lockf(fd, fcntl.LOCK_EX)
-        yield
-    finally:
+    with _PROCESS_LOCK:
+        fd = os.open(
+            LOCK_NAME,
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+            0o644,
+            dir_fd=recycle_fd,
+        )
         try:
-            fcntl.lockf(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(fd)
+            fcntl.lockf(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.lockf(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
 
 
 def _relative_inside(root: Path, source: Path) -> Path:
@@ -144,6 +150,66 @@ def _relative_inside(root: Path, source: Path) -> Path:
     if RECYCLE_DIR_NAME in relative.parts:
         raise ValueError(f"Recycle source is already inside {RECYCLE_DIR_NAME}: {source}")
     return relative
+
+
+def _open_parent_chain(
+    root_fd: int, relative: Path, opened: list[int]
+) -> tuple[int, str]:
+    parent_fd = root_fd
+    parts = relative.parts
+    for part in parts[:-1]:
+        child_fd = os.open(part, _NOFOLLOW_DIR_FLAGS, dir_fd=parent_fd)
+        opened.append(child_fd)
+        parent_fd = child_fd
+    return parent_fd, parts[-1]
+
+
+def _source_stat(
+    parent_fd: int,
+    name: str,
+    source: Path,
+    *,
+    require_regular: bool,
+) -> os.stat_result:
+    info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError(f"Recycle source must not be a symlink: {source}")
+    if require_regular and not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Recycle source must be a regular file: {source}")
+    return info
+
+
+def _fingerprint(relative: Path, info: os.stat_result) -> str:
+    digest = hashlib.sha256()
+    digest.update(b"musicbuddy-recycle-v1\0")
+    digest.update(os.fsencode(relative.as_posix()))
+    # ``st_ctime_ns`` changes when the entry is renamed, so the version must
+    # stay stable across the move into the recycle bin.
+    for value in (info.st_ino, info.st_size, info.st_mtime_ns):
+        digest.update(b"\0")
+        digest.update(str(value).encode("ascii"))
+    return digest.hexdigest()
+
+
+def _file_version(relative: Path, info: os.stat_result) -> str:
+    return _fingerprint(relative, info)
+
+
+def file_version(library_path: Path, src: Path) -> str:
+    """Return a read-only opaque fingerprint for a regular library file."""
+    root = _absolute(Path(library_path))
+    source = _absolute(Path(src))
+    relative = _relative_inside(root, source)
+    opened: list[int] = []
+    try:
+        root_fd = os.open(root, _DIR_FLAGS)
+        opened.append(root_fd)
+        parent_fd, name = _open_parent_chain(root_fd, relative, opened)
+        info = _source_stat(parent_fd, name, source, require_regular=True)
+        return _file_version(relative, info)
+    finally:
+        for fd in reversed(opened):
+            os.close(fd)
 
 
 def _write_manifest(
@@ -304,12 +370,51 @@ def _rollback_move(
         pass
 
 
+def _resolve_post_rename_conflict(
+    recycle_fd: int,
+    manifest_name: str,
+    manifest: dict[str, Any],
+    dest_name: str,
+    parent_fd: int,
+    name: str,
+    source: Path,
+) -> None:
+    try:
+        _rename_noreplace(recycle_fd, dest_name, parent_fd, name)
+    except OSError:
+        # The original path was recreated; keep the moved entry and record the
+        # conflict so reconcile and purge leave it alone.
+        conflict = dict(manifest)
+        conflict["state"] = _STATE_CONFLICT
+        _write_manifest(recycle_fd, manifest_name, conflict)
+        raise ValueError(f"Recycle source changed: {source}") from None
+    try:
+        fsync_directory_fd(parent_fd)
+    except OSError:
+        pass
+    try:
+        fsync_directory_fd(recycle_fd)
+    except OSError:
+        pass
+    _discard_manifest(recycle_fd, manifest_name)
+    raise ValueError(f"Recycle source changed: {source}")
+
+
+def _discard_manifest(recycle_fd: int, manifest_name: str) -> None:
+    try:
+        os.unlink(manifest_name, dir_fd=recycle_fd)
+        fsync_directory_fd(recycle_fd)
+    except OSError:
+        pass
+
+
 def move(
     library_path: Path,
     src: Path,
     *,
     now: datetime | None = None,
     op_id: str | None = None,
+    expected_version: str | None = None,
 ) -> Path:
     """Move ``src`` into ``library_path/.recycle`` with a crash-safe manifest."""
     root = _absolute(Path(library_path))
@@ -318,7 +423,6 @@ def move(
     moment = _utc(now)
     stamp = moment.strftime("%Y%m%dT%H%M%S%fZ")
 
-    parts = relative.parts
     opened: list[int] = []
     try:
         root_fd = os.open(root, _DIR_FLAGS)
@@ -332,15 +436,17 @@ def move(
                 if existing is not None:
                     return existing
 
-            parent_fd = root_fd
-            for part in parts[:-1]:
-                child_fd = os.open(part, _NOFOLLOW_DIR_FLAGS, dir_fd=parent_fd)
-                opened.append(child_fd)
-                parent_fd = child_fd
-            name = parts[-1]
-            info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-            if stat.S_ISLNK(info.st_mode):
-                raise ValueError(f"Recycle source must not be a symlink: {source}")
+            parent_fd, name = _open_parent_chain(root_fd, relative, opened)
+            info = _source_stat(parent_fd, name, source, require_regular=False)
+            version: str | None = None
+            if expected_version is not None:
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError(
+                        f"Recycle source must be a regular file: {source}"
+                    )
+                version = _file_version(relative, info)
+                if version != expected_version:
+                    raise ValueError(f"Recycle source changed: {source}")
 
             dest_name = ""
             for _ in range(100):
@@ -363,9 +469,47 @@ def move(
                 "op_id": op_id,
             }
             _write_manifest(recycle_fd, manifest_name, manifest)
+            if version is not None:
+                try:
+                    current = _source_stat(
+                        parent_fd, name, source, require_regular=True
+                    )
+                    current_version = _file_version(relative, current)
+                except OSError as exc:
+                    _discard_manifest(recycle_fd, manifest_name)
+                    raise ValueError(f"Recycle source changed: {source}") from exc
+                except ValueError:
+                    _discard_manifest(recycle_fd, manifest_name)
+                    raise
+                if current_version != expected_version:
+                    _discard_manifest(recycle_fd, manifest_name)
+                    raise ValueError(f"Recycle source changed: {source}")
             _rename_data(parent_fd, name, recycle_fd, dest_name)
             fsync_directory_fd(parent_fd)
             fsync_directory_fd(recycle_fd)
+
+            if version is not None:
+                try:
+                    moved = os.stat(
+                        dest_name, dir_fd=recycle_fd, follow_symlinks=False
+                    )
+                    moved_version = (
+                        _file_version(relative, moved)
+                        if stat.S_ISREG(moved.st_mode)
+                        else None
+                    )
+                except OSError:
+                    moved_version = None
+                if moved_version != expected_version:
+                    _resolve_post_rename_conflict(
+                        recycle_fd,
+                        manifest_name,
+                        manifest,
+                        dest_name,
+                        parent_fd,
+                        name,
+                        source,
+                    )
 
             done = dict(manifest)
             done["state"] = _STATE_DONE
@@ -469,7 +613,6 @@ def preserve_copy(
     moment = _utc(now)
     stamp = moment.strftime("%Y%m%dT%H%M%S%fZ")
 
-    parts = relative.parts
     opened: list[int] = []
     try:
         root_fd = os.open(root, _DIR_FLAGS)
@@ -492,15 +635,8 @@ def preserve_copy(
                     f"Recycle entry for op id {op_id!r} has different content"
                 )
 
-            parent_fd = root_fd
-            for part in parts[:-1]:
-                child_fd = os.open(part, _NOFOLLOW_DIR_FLAGS, dir_fd=parent_fd)
-                opened.append(child_fd)
-                parent_fd = child_fd
-            name = parts[-1]
-            info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-            if stat.S_ISLNK(info.st_mode):
-                raise ValueError(f"Recycle source must not be a symlink: {source}")
+            parent_fd, name = _open_parent_chain(root_fd, relative, opened)
+            _source_stat(parent_fd, name, source, require_regular=False)
 
             dest_name = ""
             for _ in range(100):
@@ -766,4 +902,12 @@ def _purge_locked(recycle_fd: int, cutoff: datetime) -> int:
     return purged
 
 
-__all__ = ["RecycleConflict", "find", "move", "preserve_copy", "purge", "reconcile"]
+__all__ = [
+    "RecycleConflict",
+    "file_version",
+    "find",
+    "move",
+    "preserve_copy",
+    "purge",
+    "reconcile",
+]

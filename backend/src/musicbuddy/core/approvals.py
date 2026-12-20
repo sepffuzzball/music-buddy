@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from musicbuddy.core import quota
@@ -22,6 +23,28 @@ DOWNLOAD_KIND = "download"
 
 class NotPendingApproval(Exception):
     """Raised when an approval job is no longer awaiting a decision."""
+
+
+class ArtistConflict(Exception):
+    """Raised when deferred artist changes can no longer be applied."""
+
+
+def lock_artist_identity(db: Session, name: str, tidal_id: str) -> None:
+    """Serialize artist additions by normalized name, then TIDAL id."""
+    db.execute(
+        text(
+            "SELECT pg_advisory_xact_lock("
+            "hashtext('artist_add'), hashtext(lower(:name)))"
+        ),
+        {"name": name.strip()},
+    )
+    db.execute(
+        text(
+            "SELECT pg_advisory_xact_lock("
+            "hashtext('artist_add_tidal'), hashtext(:tidal_id))"
+        ),
+        {"tidal_id": tidal_id},
+    )
 
 
 def _payload_artist_id(payload: object) -> int | None:
@@ -53,7 +76,12 @@ def _queue_sync(db: Session, user_id: int, artist_id: int) -> Job:
     )
 
 
-def _pending_activation_job(db: Session, user_id: int, artist_id: int) -> Job:
+def _pending_activation_job(
+    db: Session,
+    user_id: int,
+    artist_id: int,
+    details: dict[str, Any] | None = None,
+) -> Job:
     payload = {"artist_id": artist_id}
     existing = db.scalar(
         select(Job)
@@ -67,13 +95,19 @@ def _pending_activation_job(db: Session, user_id: int, artist_id: int) -> Job:
         .limit(1)
     )
     if existing is not None:
+        if details is not None:
+            extra = dict(existing.extra) if isinstance(existing.extra, dict) else {}
+            extra["artist_add"] = dict(details)
+            existing.extra = extra
         return existing
+    extra = {"artist_add": dict(details)} if details is not None else {}
     job = Job(
         kind=MONITOR_ARTIST_KIND,
         user_id=user_id,
         status=PENDING_APPROVAL,
         priority=PRIORITY["manual"],
         payload=dict(payload),
+        extra=extra,
         progress=0,
         attempts=0,
         next_run=utcnow(),
@@ -110,7 +144,57 @@ def _lock_pending_job(db: Session, job_id: int) -> Job:
     return job
 
 
-def request_activation(db: Session, user: User, artist: Artist) -> tuple[str, int]:
+def _pending_artist_add(job: Job) -> dict[str, Any] | None:
+    extra = job.extra if isinstance(job.extra, dict) else {}
+    raw = extra.get("artist_add")
+    return raw if isinstance(raw, dict) else None
+
+
+def _apply_pending_artist_add(
+    db: Session, artist: Artist, details: dict[str, Any]
+) -> None:
+    raw_tidal_id = details.get("tidal_id")
+    if not isinstance(raw_tidal_id, str) or not raw_tidal_id.strip():
+        return
+    tidal_id = raw_tidal_id.strip()
+    if artist.tidal_id is not None and artist.tidal_id != tidal_id:
+        raise ArtistConflict("Artist is already linked to a different TIDAL artist")
+    if artist.tidal_id is None:
+        other = db.scalar(
+            select(Artist)
+            .where(Artist.tidal_id == tidal_id, Artist.id != artist.id)
+            .limit(1)
+        )
+        if other is not None:
+            raise ArtistConflict("Artist is already linked to a different TIDAL artist")
+        try:
+            with db.begin_nested():
+                artist.tidal_id = tidal_id
+                db.flush()
+        except IntegrityError as exc:
+            db.expire_all()
+            raise ArtistConflict(
+                "Artist is already linked to a different TIDAL artist"
+            ) from exc
+    if not bool(artist.monitored):
+        raw_policy = details.get("policy")
+        if isinstance(raw_policy, str) and raw_policy:
+            artist.policy = raw_policy
+        raw_types = details.get("release_types")
+        if isinstance(raw_types, list):
+            deduped: list[str] = []
+            for item in raw_types:
+                if isinstance(item, str) and item not in deduped:
+                    deduped.append(item)
+            artist.release_types = deduped
+
+
+def request_activation(
+    db: Session,
+    user: User,
+    artist: Artist,
+    pending_details: dict[str, Any] | None = None,
+) -> tuple[str, int]:
     """Monitor an artist now or queue a pending approval for a member."""
     db.flush()
     artist_id = int(artist.id)
@@ -131,7 +215,7 @@ def request_activation(db: Session, user: User, artist: Artist) -> tuple[str, in
         return ("monitored", artist_id)
 
     if bool(user.needs_approval):
-        job = _pending_activation_job(db, int(user.id), artist_id)
+        job = _pending_activation_job(db, int(user.id), artist_id, pending_details)
         return (PENDING_APPROVAL, int(job.id))
 
     quota.reserve_activation(db, user, artist_id)
@@ -170,10 +254,22 @@ def approve(db: Session, admin: User, job: Job) -> None:
         artist_id = _payload_artist_id(job.payload)
         if artist_id is None:
             raise LookupError("Artist not found")
+        details = _pending_artist_add(job)
+        if details is not None:
+            raw_name = details.get("name")
+            raw_tidal_id = details.get("tidal_id")
+            if isinstance(raw_tidal_id, str) and raw_tidal_id.strip():
+                lock_artist_identity(
+                    db,
+                    raw_name if isinstance(raw_name, str) else "",
+                    raw_tidal_id.strip(),
+                )
         artist = _lock_artist(db, artist_id)
         if artist is None:
             raise LookupError("Artist not found")
         locked_job = _lock_pending_job(db, job_id)
+        if details is not None:
+            _apply_pending_artist_add(db, artist, details)
         if not bool(artist.monitored):
             quota.reserve_activation(db, requester, int(artist.id))
             artist.monitored = True
@@ -213,8 +309,10 @@ def reject(db: Session, admin: User, job: Job) -> None:
 
 
 __all__ = [
+    "ArtistConflict",
     "NotPendingApproval",
     "approve",
+    "lock_artist_identity",
     "reject",
     "request_activation",
 ]

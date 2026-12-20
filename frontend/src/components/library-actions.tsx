@@ -11,8 +11,16 @@ import {
   TriangleAlert,
 } from "lucide-react"
 
-import { useCurrentUser, type CatalogAlbum, type CatalogArtist } from "@/api"
+import {
+  ApiError,
+  useCurrentUser,
+  type CatalogAlbum,
+  type CatalogArtist,
+  type MonitorPolicy,
+  type ReleaseType,
+} from "@/api"
 import { AlbumArt } from "@/components/album-art"
+import { MonitorFields } from "@/components/monitor-dialog"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -21,6 +29,7 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
@@ -45,6 +54,7 @@ import {
 } from "@/hooks/use-library"
 import { initials } from "@/lib/format"
 import { inLibrary, yearOf } from "@/lib/library"
+import { DEFAULT_RELEASE_TYPES } from "@/lib/monitoring"
 
 /** Where each TIDAL id already sits in the library, for result badges. */
 function useLibraryIndex() {
@@ -116,7 +126,120 @@ export function QueueDownloadButton({
   )
 }
 
-/** Monitor an artist (adds them when they're new to the library). */
+/** A TIDAL artist to add, as the catalog names it. */
+export interface AddArtistTarget {
+  tidalId: string
+  name: string
+}
+
+/**
+ * Add a TIDAL artist with a policy and release types chosen up front. Members
+ * may get "waiting for approval" (toasted by useAddArtist); a 409, e.g. a name
+ * several library artists share, shows here.
+ */
+export function AddArtistDialog({
+  artist,
+  open,
+  onOpenChange,
+}: {
+  artist: AddArtistTarget | null
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}) {
+  return (
+    <Dialog open={open && artist !== null} onOpenChange={onOpenChange}>
+      <DialogContent className="max-h-[92svh] overflow-y-auto sm:max-w-lg">
+        {artist && (
+          // Keyed so each artist starts from the defaults.
+          <AddArtistForm
+            key={artist.tidalId}
+            artist={artist}
+            onDone={() => onOpenChange(false)}
+          />
+        )}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function AddArtistForm({
+  artist,
+  onDone,
+}: {
+  artist: AddArtistTarget
+  onDone: () => void
+}) {
+  const add = useAddArtist({ inlineConflicts: true })
+  const [policy, setPolicy] = React.useState<MonitorPolicy>("all")
+  const [types, setTypes] = React.useState<ReleaseType[]>(DEFAULT_RELEASE_TYPES)
+  const noTypes = types.length === 0
+  const slug = `add-artist-${artist.tidalId}`
+  const conflict =
+    add.error instanceof ApiError && add.error.status === 409
+      ? add.error.message
+      : null
+
+  return (
+    <>
+      <DialogHeader>
+        <DialogTitle>Add {artist.name}</DialogTitle>
+        <DialogDescription>
+          Monitor this TIDAL artist. Missing releases that match go to Wanted
+          and download as soon as TIDAL has them.
+        </DialogDescription>
+      </DialogHeader>
+      <form
+        id={slug}
+        className="flex flex-col gap-6"
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (noTypes || add.isPending) return
+          add.mutate(
+            {
+              tidalId: artist.tidalId,
+              name: artist.name,
+              policy,
+              releaseTypes: types,
+            },
+            { onSuccess: onDone }
+          )
+        }}
+      >
+        <MonitorFields
+          slug={slug}
+          policy={policy}
+          onPolicyChange={setPolicy}
+          types={types}
+          onTypesChange={setTypes}
+        />
+        {conflict && (
+          <Alert variant="destructive">
+            <TriangleAlert />
+            <AlertTitle>Couldn't add {artist.name}</AlertTitle>
+            <AlertDescription>
+              <p>{conflict}</p>
+            </AlertDescription>
+          </Alert>
+        )}
+      </form>
+      <DialogFooter className="gap-2">
+        <Button type="button" variant="outline" onClick={onDone}>
+          Cancel
+        </Button>
+        <Button type="submit" form={slug} disabled={add.isPending || noTypes}>
+          {add.isPending ? (
+            <Spinner data-icon="inline-start" />
+          ) : (
+            <Plus data-icon="inline-start" />
+          )}
+          Add artist
+        </Button>
+      </DialogFooter>
+    </>
+  )
+}
+
+/** Monitor an artist: opens AddArtistDialog to pick policy and types. */
 export function MonitorArtistButton({
   tidalId,
   name,
@@ -126,7 +249,7 @@ export function MonitorArtistButton({
   name: string
   monitored?: boolean
 }) {
-  const add = useAddArtist()
+  const [open, setOpen] = React.useState(false)
   if (monitored) {
     return (
       <Badge variant="soft">
@@ -136,20 +259,22 @@ export function MonitorArtistButton({
     )
   }
   return (
-    <Button
-      size="sm"
-      variant="outline"
-      disabled={add.isPending}
-      aria-label={`Monitor ${name}`}
-      onClick={() => add.mutate({ tidalId, name })}
-    >
-      {add.isPending ? (
-        <Spinner data-icon="inline-start" />
-      ) : (
+    <>
+      <Button
+        size="sm"
+        variant="outline"
+        aria-label={`Monitor ${name}`}
+        onClick={() => setOpen(true)}
+      >
         <Plus data-icon="inline-start" />
-      )}
-      Monitor
-    </Button>
+        Monitor
+      </Button>
+      <AddArtistDialog
+        artist={{ tidalId, name }}
+        open={open}
+        onOpenChange={setOpen}
+      />
+    </>
   )
 }
 

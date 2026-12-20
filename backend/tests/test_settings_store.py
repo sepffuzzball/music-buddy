@@ -423,7 +423,7 @@ def test_0008_migration_marks_existing_delivered_rows(fresh_db_url: str) -> None
                 "VALUES ('downloaded', 'Waiting', 'Body')"
             )
         alembic_command.upgrade(config, "head")
-        assert current_revision(engine) == "0016_m5_verify"
+        assert current_revision(engine) == "0017_plex_login"
         with psycopg.connect(fresh_db_url) as conn:
             states = conn.execute(
                 "SELECT title, state, deliveries FROM notifications ORDER BY id"
@@ -510,7 +510,7 @@ def test_m2_migration_upgrade_downgrade_round_trip(fresh_db_url: str) -> None:
                 "INSERT INTO artists (name, policy) VALUES ('Existing', 'legacy-value')"
             )
         run_migrations(fresh_db_url)
-        assert current_revision(engine) == "0016_m5_verify"
+        assert current_revision(engine) == "0017_plex_login"
 
         with psycopg.connect(fresh_db_url) as conn:
             policy = conn.execute(
@@ -596,7 +596,7 @@ def test_m2_migration_upgrade_downgrade_round_trip(fresh_db_url: str) -> None:
         assert "extra" not in job_columns
 
         alembic_command.upgrade(config, "head")
-        assert current_revision(engine) == "0016_m5_verify"
+        assert current_revision(engine) == "0017_plex_login"
         with psycopg.connect(fresh_db_url) as conn:
             tables = {
                 row[0]
@@ -618,7 +618,7 @@ def test_0006_migration_upgrade_downgrade_round_trip(fresh_db_url: str) -> None:
     try:
         alembic_command.upgrade(config, "0005_m2")
         alembic_command.upgrade(config, "head")
-        assert current_revision(engine) == "0016_m5_verify"
+        assert current_revision(engine) == "0017_plex_login"
 
         with psycopg.connect(fresh_db_url, autocommit=True) as conn:
             rejected_job_id = conn.execute(
@@ -727,7 +727,7 @@ def test_0006_migration_upgrade_downgrade_round_trip(fresh_db_url: str) -> None:
             conn.execute("INSERT INTO jobs (kind, status) VALUES ('download', 'rejected')")
 
         alembic_command.upgrade(config, "head")
-        assert current_revision(engine) == "0016_m5_verify"
+        assert current_revision(engine) == "0017_plex_login"
         with psycopg.connect(fresh_db_url, autocommit=True) as conn:
             conn.execute("INSERT INTO jobs (kind, status) VALUES ('download', 'rejected')")
     finally:
@@ -740,7 +740,7 @@ def test_0010_m3_fixes_upgrade_downgrade_round_trip(fresh_db_url: str) -> None:
     try:
         alembic_command.upgrade(config, "0009_m3")
         alembic_command.upgrade(config, "head")
-        assert current_revision(engine) == "0016_m5_verify"
+        assert current_revision(engine) == "0017_plex_login"
 
         with psycopg.connect(fresh_db_url, autocommit=True) as conn:
             conn.execute(
@@ -831,6 +831,58 @@ def test_0010_m3_fixes_upgrade_downgrade_round_trip(fresh_db_url: str) -> None:
         assert "ix_listens_unattributed_server_account_listened_at" not in indexes
 
         alembic_command.upgrade(config, "head")
+        assert current_revision(engine) == "0017_plex_login"
+    finally:
+        engine.dispose()
+
+
+def test_0017_plex_login_migration_round_trip(fresh_db_url: str) -> None:
+    config = alembic_config(fresh_db_url)
+    engine = create_engine_from_url(fresh_db_url)
+    try:
+        alembic_command.upgrade(config, "0016_m5_verify")
         assert current_revision(engine) == "0016_m5_verify"
+        with psycopg.connect(fresh_db_url, autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO users (name, role, auth_source) "
+                "VALUES ('Existing', 'member', 'plex')"
+            )
+
+        alembic_command.upgrade(config, "head")
+        assert current_revision(engine) == "0017_plex_login"
+
+        with psycopg.connect(fresh_db_url, autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO users (name, role, auth_source) "
+                "VALUES ('New', 'member', 'plex')"
+            )
+        with psycopg.connect(fresh_db_url) as conn:
+            columns = {
+                row[0]: row
+                for row in conn.execute(
+                    "SELECT column_name, is_nullable, column_default "
+                    "FROM information_schema.columns "
+                    "WHERE table_name = 'users'"
+                ).fetchall()
+            }
+            grants = conn.execute(
+                "SELECT name, plex_login_granted FROM users ORDER BY id"
+            ).fetchall()
+        assert "plex_login_granted" in columns
+        assert columns["plex_login_granted"][1] == "NO"
+        assert str(columns["plex_login_granted"][2]) == "false"
+        assert grants == [("Existing", False), ("New", False)]
+
+        alembic_command.downgrade(config, "0016_m5_verify")
+        assert current_revision(engine) == "0016_m5_verify"
+        with psycopg.connect(fresh_db_url) as conn:
+            columns = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'users'"
+                ).fetchall()
+            }
+        assert "plex_login_granted" not in columns
     finally:
         engine.dispose()

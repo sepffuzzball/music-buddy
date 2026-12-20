@@ -832,4 +832,76 @@ describe("simulated M2 endpoints", () => {
       needs_approval: true,
     })
   })
+
+  it("lists Plex listening profiles with their plex.tv ids", async () => {
+    const users = await sim("demo").users()
+    const access = Object.fromEntries(
+      users.map((u) => [u.name, [u.login_access, u.plex_account_id]])
+    )
+    expect(access).toMatchObject({
+      "Alex Morgan": ["bootstrap", null],
+      "Jordan Lee": ["configured", 2_873_102],
+      "Sam Ortiz": ["profile", 4_118_902],
+      "Sam O.": ["profile", 5_602_177],
+      "Taylor Brooks": ["granted", 4_870_215],
+    })
+  })
+
+  it("grants and revokes profile login, persisted per session", async () => {
+    const store = memoryStore()
+    const api = sim("demo", { store })
+    const granted = await api.updateUser(4, { plex_login_granted: true })
+    expect(granted).toMatchObject({ id: 4, login_access: "granted" })
+    // Revoke keeps quotas and everything else about the profile.
+    await api.updateUser(6, { quota_artists_week: 3 })
+    const revoked = await api.updateUser(6, { plex_login_granted: false })
+    expect(revoked).toMatchObject({
+      login_access: "profile",
+      quota_artists_week: 3,
+    })
+    const again = await sim("demo", { store }).users()
+    expect(again.find((u) => u.id === 4)?.login_access).toBe("granted")
+    expect(again.find((u) => u.id === 6)?.login_access).toBe("profile")
+  })
+
+  it("refuses login changes for configured and bootstrap people", async () => {
+    const api = sim("demo")
+    await expect(
+      api.updateUser(2, { plex_login_granted: false })
+    ).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringMatching(/PLEX_ADMIN_IDS or PLEX_MEMBER_IDS/),
+    })
+    await expect(
+      api.updateUser(1, { plex_login_granted: true })
+    ).rejects.toMatchObject({ status: 409 })
+    await expect(
+      api.updateUser(4, {
+        plex_login_granted: "yes" as unknown as boolean,
+      })
+    ).rejects.toMatchObject({ status: 422 })
+    expect((await api.users()).find((u) => u.id === 4)?.login_access).toBe(
+      "profile"
+    )
+  })
+
+  it("refuses login changes for disabled profiles", async () => {
+    const store = memoryStore()
+    const state = seedLibraryState("demo")
+    state.disabledUsers = { "5": true }
+    store.setItem("k", JSON.stringify(state))
+    await expect(
+      sim("demo", { store }).updateUser(5, { plex_login_granted: true })
+    ).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringMatching(/is disabled/),
+    })
+  })
+
+  it("only lets admins change login grants", async () => {
+    const member = sim("demo", { role: "member", userId: 2 })
+    await expect(
+      member.updateUser(4, { plex_login_granted: true })
+    ).rejects.toMatchObject({ status: 403 })
+  })
 })

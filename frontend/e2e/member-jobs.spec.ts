@@ -71,6 +71,31 @@ async function checkLayout(page: Page, theme: Theme) {
   expect(overflow).toBeLessThanOrEqual(1)
 }
 
+/** Gives the admin `count` extra finished jobs (test only). */
+async function addAdminJobs(page: Page, count: number) {
+  await page.evaluate((n) => {
+    const key = "musicbuddy.demo-library"
+    const state = JSON.parse(sessionStorage.getItem(key)!) as {
+      nextId: number
+      jobs: Record<string, unknown>[]
+    }
+    for (let i = 0; i < n; i++) {
+      state.jobs.push({
+        id: state.nextId++,
+        kind: "link_health",
+        title: `Admin check ${i + 1}`,
+        status: "done",
+        progress: 100,
+        error: null,
+        user_id: 1,
+        created_at: new Date().toISOString(),
+        finished_at: new Date().toISOString(),
+      })
+    }
+    sessionStorage.setItem(key, JSON.stringify(state))
+  }, count)
+}
+
 for (const theme of ["light", "dark"] as const) {
   test.describe(`${theme} theme`, () => {
     test("a member cancels and retries their own download", async ({
@@ -158,6 +183,50 @@ for (const theme of ["light", "dark"] as const) {
       )
       await checkLayout(page, theme)
       await page.screenshot({ path: info.outputPath("member-no-controls.png") })
+    })
+
+    test("a member's pages and job types only count their own jobs", async ({
+      page,
+    }, info) => {
+      await seed(page, theme, 2)
+      await page.goto("/jobs")
+      await expect(
+        page.getByRole("row", { name: new RegExp(HAIM) })
+      ).toBeVisible()
+      await addAdminJobs(page, 30)
+      await page.reload()
+      const range = page.getByTestId("jobs-range")
+      await expect(range).toHaveText("1–1 of 1")
+      await expect(
+        page.getByRole("table", { name: "Jobs" }).locator("tbody > tr")
+      ).toHaveCount(1)
+      await expect(
+        page.getByRole("button", { name: "Next page" })
+      ).toBeDisabled()
+      await expect(
+        page.getByRole("button", { name: "Previous page" })
+      ).toBeDisabled()
+      await expect(page.getByRole("row", { name: /Admin check/ })).toHaveCount(
+        0
+      )
+      // Only the member's own job types are offered.
+      await page.getByRole("combobox", { name: "Job type" }).click()
+      await expect(page.getByRole("option")).toHaveText([
+        "All types",
+        "Download",
+      ])
+      await page.getByRole("option", { name: "Download" }).click()
+      await expect(range).toHaveText("1–1 of 1")
+      await checkLayout(page, theme)
+      await page.screenshot({ path: info.outputPath("member-jobs-paged.png") })
+
+      // The admin sees the extra jobs and pages through them.
+      await switchUser(page, 1, theme)
+      await page.goto("/jobs")
+      await expect(range).toHaveText(/^1–25 of \d+$/)
+      await expect(
+        page.getByRole("button", { name: "Next page" })
+      ).toBeEnabled()
     })
 
     test("retrying past the weekly quota shows the server's reason", async ({

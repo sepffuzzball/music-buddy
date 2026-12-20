@@ -21,12 +21,26 @@ export interface User {
   /** Admin view only (USR-05): weekly caps; null means no limit. */
   quota_artists_week?: number | null
   quota_gb_week?: number | null
+  /** Admin view only: numeric plex.tv account id, when the person has one. */
+  plex_account_id?: number | null
+  /** Admin view only: how (or whether) this person may sign in. */
+  login_access?: LoginAccess
 }
+
+/**
+ * profile: listening-only (made by Plex account sync, can't sign in).
+ * granted: an admin granted member sign-in.
+ * configured: sign-in set by PLEX_ADMIN_IDS / PLEX_MEMBER_IDS.
+ * bootstrap: the local bootstrap admin.
+ */
+export type LoginAccess = "profile" | "granted" | "configured" | "bootstrap"
 
 export interface UserPatch {
   needs_approval?: boolean
   quota_artists_week?: number | null
   quota_gb_week?: number | null
+  /** Grant (member) or revoke sign-in for a Plex profile; strict boolean. */
+  plex_login_granted?: boolean
 }
 
 export interface Session {
@@ -101,6 +115,9 @@ export interface ArtistPatch {
   policy?: MonitorPolicy
   release_types?: ReleaseType[]
 }
+
+/** POST /api/library/artists extras; omitted fields keep server defaults. */
+export type AddArtistOptions = Pick<ArtistPatch, "policy" | "release_types">
 
 export interface ArtistMonitoring {
   id: number
@@ -355,6 +372,16 @@ export interface LibraryListing {
   review_total?: number
 }
 
+/**
+ * A review track's file right now (GET /api/library/review/{id}/file, admin).
+ * `path` is relative to the library root; `version` is an opaque fingerprint
+ * the recycle request echoes back so a file that changed since is refused.
+ */
+export interface ReviewFile {
+  path: string
+  version: string
+}
+
 /** review_total, falling back to the rows in hand when a server omits it. */
 export const reviewTotal = (listing: LibraryListing) =>
   listing.review_total ?? listing.review.length
@@ -395,7 +422,11 @@ export const JOB_RUN_STATUSES = [
 ] as const
 export type JobRunStatus = (typeof JOB_RUN_STATUSES)[number]
 
-/** One attempt at a job (GET /api/jobs/{id}/runs; owner or admin). */
+/**
+ * One attempt at a job (GET /api/jobs/{id}/runs; owner or admin). Runs
+ * arrive oldest first. `attempt` counts within a retry cycle, so it starts
+ * over at 1 after a manual retry and is not unique within a job.
+ */
 export interface JobRun {
   attempt: number
   status: JobRunStatus | (string & {})
@@ -407,6 +438,19 @@ export interface JobRun {
 export interface JobsListing {
   jobs: Job[]
   downloads_enabled: boolean
+  /** Jobs matching the query before paging; older servers omit it. */
+  total?: number
+  /** Every job type this user can see, regardless of filter and page. */
+  kinds?: string[]
+}
+
+/** Optional paging for GET /api/jobs; no arguments lists every job. */
+export interface JobsQuery {
+  /** Exact job type, e.g. "download". */
+  kind?: string
+  /** 1-100. */
+  limit?: number
+  offset?: number
 }
 
 export type JobAction = "pause" | "resume" | "retry" | "cancel"
@@ -944,14 +988,41 @@ export function createApiClient(transport: Transport) {
     importLibrary: () => request<Created>("POST", "/api/library/import"),
     resolveReview: (id: number, mbid: string) =>
       request<Created>("PATCH", `/api/library/review/${id}`, { mbid }),
-    addArtist: (tidalId: string, name: string) =>
+    /** Admin: keep the file as is and stop flagging it, even on re-import. */
+    ignoreReview: (id: number) =>
+      request<Created>("POST", `/api/library/review/${id}/ignore`),
+    /** Admin: where a review track's file is now, to confirm a recycle. */
+    reviewFile: (id: number) =>
+      request<ReviewFile>("GET", `/api/library/review/${id}/file`),
+    /** Admin: move the file to the recycle folder; send reviewFile() as is. */
+    recycleReview: (id: number, file: ReviewFile) =>
+      request<Created>("POST", `/api/library/review/${id}/recycle`, {
+        path: file.path,
+        version: file.version,
+      }),
+    /**
+     * Omitted policy/release types keep the server defaults. 409 carries a
+     * readable reason (e.g. several unlinked library artists share the name).
+     */
+    addArtist: (
+      tidalId: string,
+      name: string,
+      options: AddArtistOptions = {}
+    ) =>
       request<Created>("POST", "/api/library/artists", {
         tidal_id: tidalId,
         name,
+        ...(options.policy ? { policy: options.policy } : {}),
+        ...(options.release_types
+          ? { release_types: options.release_types }
+          : {}),
       }),
     queueDownload: (tidalId: string) =>
       request<Created>("POST", "/api/downloads", { tidal_id: tidalId }),
     jobs: () => request<JobsListing>("GET", "/api/jobs"),
+    /** The Jobs page: one page of jobs, optionally of a single type. */
+    jobsPage: ({ kind, limit, offset }: JobsQuery) =>
+      request<JobsListing>("GET", `/api/jobs?${qs({ kind, limit, offset })}`),
     jobAction: (id: number, action: JobAction) =>
       request<Created>("POST", `/api/jobs/${id}/${action}`),
     jobRuns: (id: number) =>

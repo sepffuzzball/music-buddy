@@ -145,8 +145,8 @@ The base Secret name is `musicbuddy-secrets`. Never commit real values.
   and owning role.
 - **`BOOTSTRAP_USERNAME`** and **`BOOTSTRAP_PASSWORD`**: local bootstrap admin
   created on first startup only. The bootstrap login is disabled permanently
-  once a Plex admin signs in. Changing these values later does not change an
-  existing database.
+  once a Plex admin signs in successfully; Plex account sync alone does not
+  disable it. Changing these values later does not change an existing database.
 - **`METRICS_TOKEN`**: optional bearer token for `GET /metrics`. When set,
   Prometheus must send `Authorization: Bearer <token>` (otherwise `/metrics`
   returns 401). Leave it empty only if the endpoint is protected by other
@@ -204,7 +204,12 @@ Database-backed metrics:
 - `musicbuddy_job_failures_24h{kind}` - failed job runs in the last 24 hours
   by kind.
 - `musicbuddy_downloads_completed_24h` - completed download jobs in the last
-  24 hours.
+  24 hours. The scheduler prunes the oldest `done` and `cancelled` jobs by
+  finish time to the latest 1000 globally in batches at most every 10 minutes,
+  always keeping cancelled downloads (they may be needed to recover partially
+  replaced albums) and keeping failed, rejected, active, waiting-approval and
+  recovery jobs; run-based metrics and download history reflect the retained
+  jobs.
 - `musicbuddy_tracks_downloaded_today{provider}` and
   `musicbuddy_bytes_downloaded_today{provider}` - today's usage in the
   configured time zone.
@@ -360,7 +365,7 @@ with one replica.
   calls serialize. A process waits up to `MIGRATION_LOCK_TIMEOUT_S` seconds
   (default 600) for the lock before failing with a retry message. The queue
   schema is applied by revision `0002_queue`; other revisions run in order
-  through `0016_m5_verify` (the current migration head).
+  through `0017_plex_login` (the current migration head).
 - Revision `0014_m5_perf` builds its indexes concurrently with
   `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, so it does not block writers. It
   can take longer on large `listens` tables, and it is safe to re-run: a valid
@@ -376,6 +381,9 @@ with one replica.
   metadata verification check retries unreadable albums at the back of the
   queue instead of repeatedly selecting them first. Its downgrade drops the
   column.
+- Revision `0017_plex_login` adds `users.plex_login_granted` so admin login
+  grants stay separate from Plex profile and role state. Its downgrade drops
+  the column, so explicit member login grants are lost.
 - `GET /readyz` returns 200 only when the database is reachable and the
   current Alembic revision equals the image's head. During a rollout, watch
   readiness and the init container logs:
@@ -427,9 +435,11 @@ A code rollback means running the previous image against a schema it expects:
 
 Downgrade caveats:
 
-- Every revision from `0001_initial` through `0016_m5_verify` has a `downgrade()`,
+- Every revision from `0001_initial` through `0017_plex_login` has a `downgrade()`,
   but downgrades are destructive for the data added by that revision. Read
   the target revision's `downgrade()` before running it.
+- `0017_plex_login` drops `users.plex_login_granted`, so member Plex login
+  grants made on `Users` must be granted again after re-upgrading.
 - `0013_m5` drops `review_items` and `albums.verified_at`, maps the newer
   themes back to old values (`tokyo-night-day` and `catppuccin-latte` become
   `light`; the other added themes become `dark`) and restores the old theme

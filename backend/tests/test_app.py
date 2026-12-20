@@ -723,6 +723,8 @@ def test_demo_mode_is_isolated_and_never_touches_production_state(
                 "needs_approval": False,
                 "quota_artists_week": None,
                 "quota_gb_week": None,
+                "plex_account_id": None,
+                "login_access": "bootstrap",
             }
         ]
         assert client.get("/readyz").status_code == 200

@@ -30,7 +30,7 @@ from musicbuddy.jobs import control
 from musicbuddy.jobs.library import ParsedTrackFile, _read_track
 from musicbuddy.pipeline import audio as pipeline_audio
 from musicbuddy.pipeline.audio import _set_fd_mode, patch_flac_tags
-from musicbuddy.providers.musicbrainz import MusicBrainzProvider
+from musicbuddy.providers.musicbrainz import MusicBrainzProvider, MusicBrainzProviderError
 from musicbuddy.providers.musicbrainz import provider_for as musicbrainz_provider_for
 from musicbuddy.providers.tidal import (
     SourceProvider,
@@ -42,6 +42,11 @@ from musicbuddy.providers.tidal import (
 MAX_ARTWORK_BYTES = 20 * 1024 * 1024
 ARTWORK_FETCH_FAILED_DETAIL = "Couldn't fetch the artwork. Try again later."
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_MB_RELEASE_FAILURE_LIMIT = 5
+MB_SKIPPED_WARNING = (
+    "Remaining MusicBrainz release lookups were skipped for this run after "
+    "5 failed lookups"
+)
 
 
 class MetadataJobError(RuntimeError):
@@ -71,6 +76,22 @@ class _MbTrack:
 
 
 @dataclass
+class _MusicBrainzReleaseState:
+    """Track MusicBrainz release lookup failures for one verification run."""
+
+    consecutive_failures: int = 0
+    circuit_open: bool = False
+
+    def record_failure(self) -> None:
+        self.consecutive_failures += 1
+        if self.consecutive_failures >= _MB_RELEASE_FAILURE_LIMIT:
+            self.circuit_open = True
+
+    def record_success(self) -> None:
+        self.consecutive_failures = 0
+
+
+@dataclass
 class _PreparedAlbum:
     mb_release: dict[str, Any] | None
     mb_ok: bool
@@ -83,6 +104,7 @@ class _PreparedAlbum:
     artwork_source: str | None
     artwork_url: str | None
     artwork_failed: bool
+    mb_skipped: bool = False
 
 
 def _positive_int(value: Any) -> int | None:
@@ -941,36 +963,54 @@ def _prepare_album(
     root: Path,
     mb_setup_error: str | None,
     tidal_setup_error: str | None,
+    mb_state: _MusicBrainzReleaseState | None = None,
 ) -> _PreparedAlbum:
     warnings: list[str] = []
     failed = False
     mb_release: dict[str, Any] | None = None
     mb_ok = False
+    mb_skipped = False
     if album.mbid:
         if mb_setup_error:
             warnings.append(mb_setup_error)
             failed = True
         elif mb_provider is not None:
-            try:
-                raw_release = mb_provider.release(album.mbid)
-            except ProviderBlocked:
-                raise
-            except Exception as exc:
-                warnings.append(
-                    f"MusicBrainz release lookup failed for {album.mbid}: "
-                    f"{type(exc).__name__}: {exc}"
-                )
+            if mb_state is not None and mb_state.circuit_open:
+                mb_skipped = True
                 failed = True
             else:
-                if raw_release is None:
-                    warnings.append(f"MusicBrainz release not found: {album.mbid}")
+                try:
+                    raw_release = mb_provider.release(album.mbid)
+                except ProviderBlocked:
+                    raise
+                except MusicBrainzProviderError as exc:
+                    if mb_state is not None:
+                        mb_state.record_failure()
+                    warnings.append(
+                        f"MusicBrainz release lookup failed for {album.mbid}: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
                     failed = True
-                elif isinstance(raw_release, dict):
-                    mb_release = raw_release
-                    mb_ok = True
+                except Exception as exc:
+                    warnings.append(
+                        f"MusicBrainz release lookup failed for {album.mbid}: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    failed = True
                 else:
-                    warnings.append(f"MusicBrainz returned an invalid release: {album.mbid}")
-                    failed = True
+                    if mb_state is not None:
+                        mb_state.record_success()
+                    if raw_release is None:
+                        warnings.append(f"MusicBrainz release not found: {album.mbid}")
+                        failed = True
+                    elif isinstance(raw_release, dict):
+                        mb_release = raw_release
+                        mb_ok = True
+                    else:
+                        warnings.append(
+                            f"MusicBrainz returned an invalid release: {album.mbid}"
+                        )
+                        failed = True
 
     tidal_detail: dict[str, Any] | None = None
     tidal_ok = False
@@ -1034,6 +1074,7 @@ def _prepare_album(
         artwork_source=artwork_source,
         artwork_url=artwork_url,
         artwork_failed=artwork_failed,
+        mb_skipped=mb_skipped,
     )
 
 
@@ -1345,6 +1386,7 @@ def _verify_album(
     expected_token: str | None = None,
     mb_setup_error: str | None = None,
     tidal_setup_error: str | None = None,
+    mb_state: _MusicBrainzReleaseState | None = None,
 ) -> None:
     album_id = int(album.id or 0)
     if album_lock_for(db, album_id) is None:
@@ -1375,11 +1417,14 @@ def _verify_album(
         root,
         mb_setup_error,
         tidal_setup_error,
+        mb_state=mb_state,
     )
     if job is not None:
         _validate_job_claim(db, job, expected_token)
         for warning in prepared.warnings:
             _record_warning(job, warning)
+        if prepared.mb_skipped:
+            _record_warning(job, MB_SKIPPED_WARNING)
         fresh_album = _fresh_album(db, album_id)
         if fresh_album is None:
             return
@@ -1475,6 +1520,7 @@ def handle(db: Session, job: Job, settings: Settings) -> None:
         tidal_source = None
         tidal_setup_error = f"TIDAL provider unavailable: {type(exc).__name__}: {exc}"
     root = Path(settings.library_path).resolve()
+    mb_state = _MusicBrainzReleaseState()
     try:
         for album_id in album_ids:
             _validate_job_claim(db, job, original_token)
@@ -1497,6 +1543,7 @@ def handle(db: Session, job: Job, settings: Settings) -> None:
                     expected_token=original_token,
                     mb_setup_error=mb_setup_error,
                     tidal_setup_error=tidal_setup_error,
+                    mb_state=mb_state,
                 )
                 _validate_job_claim(db, job, original_token)
                 db.commit()

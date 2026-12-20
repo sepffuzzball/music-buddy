@@ -10,6 +10,7 @@ import {
   reviewTotal,
   trackSessionUser,
   type Job,
+  type JobsListing,
   type LibraryListing,
   type Session,
   type Transport,
@@ -30,8 +31,13 @@ import {
   confidencePercent,
   inLibrary,
   jobActions,
+  jobKindLabel,
+  jobKindOptions,
+  jobsPageFallback,
+  jobsRangeLabel,
   jobState,
   matchAlbum,
+  numberRuns,
   parseMbid,
   policyLabel,
   qualityLabel,
@@ -88,6 +94,9 @@ describe("library api client", () => {
     await api.queueDownload("777")
     await api.addArtist("31", "Crumb")
     await api.resolveReview(4, MBID)
+    await api.ignoreReview(4)
+    await api.reviewFile(4)
+    await api.recycleReview(4, { path: "A/B/c d.flac", version: "v1" })
     await api.jobAction(9, "pause")
     await api.disconnectTidal("download")
     await api.connectTidal("personal")
@@ -136,6 +145,24 @@ describe("library api client", () => {
         method: "PATCH",
         csrf: "tok",
         body: { mbid: MBID },
+      },
+      {
+        path: "/api/library/review/4/ignore",
+        method: "POST",
+        csrf: "tok",
+        body: undefined,
+      },
+      {
+        path: "/api/library/review/4/file",
+        method: "GET",
+        csrf: null,
+        body: undefined,
+      },
+      {
+        path: "/api/library/review/4/recycle",
+        method: "POST",
+        csrf: "tok",
+        body: { path: "A/B/c d.flac", version: "v1" },
       },
       {
         path: "/api/jobs/9/pause",
@@ -384,6 +411,136 @@ describe("simulated library", () => {
     )
   })
 
+  it("adds an artist with the chosen policy and release types", async () => {
+    const api = simClient("demo")
+    const { artists } = await api.searchCatalog("jungle")
+    await expect(
+      api.addArtist(artists[0]!.id, "Jungle", {
+        policy: "future",
+        release_types: ["album", "live"],
+      })
+    ).resolves.toMatchObject({ id: expect.any(Number) })
+    const library = await api.library({ q: "jungle" })
+    expect(library.artists).toHaveLength(1)
+    expect(library.artists[0]).toMatchObject({
+      tidal_id: artists[0]!.id,
+      monitored: true,
+      policy: "future",
+      release_types: ["album", "live"],
+    })
+    // Omitted fields keep the defaults.
+    await api.addArtist("9001", "Floating Points")
+    expect((await api.library({ q: "floating" })).artists[0]).toMatchObject({
+      policy: "all",
+      release_types: ["album", "ep", "single"],
+    })
+    await expect(
+      api.addArtist("9002", "Nobody", { release_types: [] })
+    ).rejects.toMatchObject({ status: 422 })
+  })
+
+  /** Puts library artists without a TIDAL id (e.g. imported) in the store. */
+  async function withUnlinked(store: KeyValueStore, ...names: string[]) {
+    await simClient("demo", store).library()
+    const raw = JSON.parse(store.getItem("k")!) as {
+      artists: LibraryListing["artists"]
+      nextId: number
+    }
+    const ids = names.map((name) => {
+      const id = raw.nextId++
+      raw.artists.push({
+        id,
+        name,
+        tidal_id: null,
+        monitored: false,
+        policy: "all",
+        release_types: ["album", "ep", "single"],
+      })
+      return id
+    })
+    store.setItem("k", JSON.stringify(raw))
+    return ids
+  }
+
+  const named = async (api: ReturnType<typeof simClient>, name: string) =>
+    (await api.library({ q: name })).artists.filter(
+      (a) => a.name.toLowerCase() === name.toLowerCase()
+    )
+
+  it("links a same-name library artist without a TIDAL id", async () => {
+    const store = memoryStore()
+    const [id] = await withUnlinked(store, "Floating Points")
+    const api = simClient("demo", store)
+    await expect(
+      api.addArtist("4242", "floating points", { policy: "albums" })
+    ).resolves.toEqual({ id })
+    expect(await named(api, "Floating Points")).toEqual([
+      expect.objectContaining({
+        id,
+        name: "Floating Points",
+        tidal_id: "4242",
+        monitored: true,
+        policy: "albums",
+      }),
+    ])
+  })
+
+  it("refuses to guess between several unlinked same-name artists", async () => {
+    const store = memoryStore()
+    await withUnlinked(store, "Floating Points", "FLOATING POINTS")
+    const api = simClient("demo", store)
+    await expect(
+      api.addArtist("4242", "Floating Points")
+    ).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringContaining(
+        "2 library artists are called Floating Points"
+      ),
+    })
+    expect(await named(api, "Floating Points")).toHaveLength(2)
+  })
+
+  it("keeps a member's chosen policy through approval", async () => {
+    const store = memoryStore()
+    const [id] = await withUnlinked(store, "Floating Points")
+    const as = (role: "admin" | "member", userId: number) =>
+      createApiClient(
+        createLibraryTransport({
+          seed: "demo",
+          store,
+          key: "k",
+          role: () => role,
+          userId: () => userId,
+        })
+      )
+    // Demo member 3 needs approval.
+    const member = as("member", 3)
+    const admin = as("admin", 1)
+    await expect(
+      member.addArtist("4242", "Floating Points", {
+        policy: "albums_eps",
+        release_types: ["album"],
+      })
+    ).resolves.toMatchObject({ status: "pending_approval" })
+    expect((await named(admin, "Floating Points"))[0]).toMatchObject({
+      monitored: false,
+      tidal_id: null,
+    })
+    const approval = (await admin.approvals()).items.find(
+      (a) => a.title === "Floating Points"
+    )!
+    await admin.decideApproval(approval.id, "approve")
+    expect(await named(admin, "Floating Points")).toEqual([
+      expect.objectContaining({
+        id,
+        tidal_id: "4242",
+        monitored: true,
+        policy: "albums_eps",
+        release_types: ["album"],
+      }),
+    ])
+  })
+
   it("walks a job through pause, resume, cancel and retry", async () => {
     const api = simClient("demo")
     const running = (await api.jobs()).jobs.find(
@@ -414,6 +571,83 @@ describe("simulated library", () => {
     })
     await api.resolveReview(review[0]!.id, MBID)
     expect((await api.library()).review).toHaveLength(review.length - 1)
+  })
+
+  it("ignores a review track without touching anything else", async () => {
+    const store = memoryStore()
+    const api = simClient("demo", store)
+    const { review, total } = await api.library()
+    await expect(api.ignoreReview(review[0]!.id)).resolves.toEqual({
+      id: review[0]!.id,
+    })
+    const after = await api.library()
+    expect(after.review.map((r) => r.id)).toEqual(
+      review.slice(1).map((r) => r.id)
+    )
+    expect(after.total).toBe(total)
+    await expect(api.ignoreReview(review[0]!.id)).rejects.toMatchObject({
+      status: 404,
+    })
+    // Persists for the next client on the same session store.
+    expect((await simClient("demo", store).library()).review).toHaveLength(
+      review.length - 1
+    )
+  })
+
+  it("recycles a review file only with the path and version just read", async () => {
+    const store = memoryStore()
+    const api = simClient("demo", store)
+    const { review } = await api.library()
+    const kids = review.find((r) => r.title === "Kids")!
+    const file = await api.reviewFile(kids.id)
+    expect(file.path).toBe("MGMT/Oracular Spectacular/Kids.flac")
+    expect(file.version).toEqual(expect.any(String))
+    // Looking again gives the same answer and changes nothing.
+    expect(await api.reviewFile(kids.id)).toEqual(file)
+    expect((await api.library()).review).toHaveLength(review.length)
+
+    await expect(
+      api.recycleReview(kids.id, { ...file, version: "stale" })
+    ).rejects.toMatchObject({ status: 409 })
+    await expect(
+      api.recycleReview(kids.id, { ...file, path: "MGMT/other.flac" })
+    ).rejects.toMatchObject({ status: 409 })
+    expect((await api.library()).review).toHaveLength(review.length)
+
+    await expect(api.recycleReview(kids.id, file)).resolves.toEqual({
+      id: kids.id,
+    })
+    expect(
+      (await simClient("demo", store).library()).review.map((r) => r.id)
+    ).not.toContain(kids.id)
+    await expect(api.reviewFile(kids.id)).rejects.toMatchObject({
+      status: 404,
+    })
+  })
+
+  it("keeps review files and actions admin only", async () => {
+    const store = memoryStore()
+    const as = (role: "admin" | "member") =>
+      createApiClient(
+        createLibraryTransport({
+          seed: "demo",
+          store,
+          key: "k",
+          role: () => role,
+        })
+      )
+    const member = as("member")
+    const { review } = await member.library()
+    const id = review[0]!.id
+    const file = await as("admin").reviewFile(id)
+    await expect(member.reviewFile(id)).rejects.toMatchObject({ status: 403 })
+    await expect(member.ignoreReview(id)).rejects.toMatchObject({
+      status: 403,
+    })
+    await expect(member.recycleReview(id, file)).rejects.toMatchObject({
+      status: 403,
+    })
+    expect((await member.library()).review).toHaveLength(review.length)
   })
 
   it("starts empty and fills after linking TIDAL and importing", async () => {
@@ -701,5 +935,254 @@ describe("fake transport accounts", () => {
     const { jobs } = await api.jobs()
     expect(jobs.length).toBeGreaterThan(0)
     for (const j of jobs) expect(j).not.toHaveProperty("user_id")
+  })
+})
+
+/** A demo-seeded store with `extra` more admin download jobs in it. */
+async function seededStore(extra: number, owner?: number) {
+  const store = memoryStore()
+  await simClient("demo", store).jobs()
+  const state = JSON.parse(store.getItem("k")!) as {
+    nextId: number
+    jobs: (Job & { user_id?: number })[]
+  }
+  for (let i = 0; i < extra; i++) {
+    state.jobs.push({
+      ...job({
+        id: state.nextId++,
+        kind: "metadata_verify",
+        title: `Old verify ${i + 1}`,
+        status: "done",
+        progress: 100,
+        // Older than every seeded job, newest first.
+        created_at: new Date(
+          Date.UTC(2020, 0, 1, 0, 0, 0) - i * 60_000
+        ).toISOString(),
+      }),
+      ...(owner ? { user_id: owner } : {}),
+    })
+  }
+  store.setItem("k", JSON.stringify(state))
+  return store
+}
+
+const roleClient = (
+  store: KeyValueStore,
+  role: "admin" | "member",
+  userId: number
+) =>
+  createApiClient(
+    createLibraryTransport({
+      seed: "demo",
+      store,
+      key: "k",
+      role: () => role,
+      userId: () => userId,
+    })
+  )
+
+describe("jobs paging", () => {
+  it("keeps the unpaged route and builds the paged one", async () => {
+    const transport = vi.fn<Transport>(async () =>
+      jsonResponse(200, { jobs: [], downloads_enabled: true })
+    )
+    const api = createApiClient(transport)
+    await api.jobs()
+    await api.jobsPage({ kind: "download", offset: 25, limit: 25 })
+    await api.jobsPage({ offset: 0, limit: 25 })
+    expect(transport.mock.calls.map(([path]) => path)).toEqual([
+      "/api/jobs",
+      "/api/jobs?kind=download&limit=25&offset=25",
+      "/api/jobs?limit=25&offset=0",
+    ])
+  })
+
+  it("pages the simulated jobs newest first with a total and every type", async () => {
+    const store = await seededStore(40)
+    const api = roleClient(store, "admin", 1)
+    const all = await api.jobs()
+    const first = await api.jobsPage({ offset: 0, limit: 25 })
+    const second = await api.jobsPage({ offset: 25, limit: 25 })
+    expect(first.total).toBe(all.jobs.length)
+    expect(all.jobs.length).toBeGreaterThan(50)
+    expect(first.jobs).toHaveLength(25)
+    expect(second.jobs).toHaveLength(25)
+    expect([...first.jobs, ...second.jobs].map((j) => j.id)).toEqual(
+      all.jobs.slice(0, 50).map((j) => j.id)
+    )
+    const created = all.jobs.map((j) => j.created_at)
+    expect(created).toEqual([...created].sort().reverse())
+    // The unpaged listing still answers with every job.
+    expect(all.total).toBe(all.jobs.length)
+    expect(first.kinds).toEqual(
+      expect.arrayContaining(["download", "import", "metadata_verify"])
+    )
+    expect(first.kinds).toEqual([...first.kinds!].sort())
+    // Past the end: an empty page, but the total still says how many.
+    const beyond = await api.jobsPage({ offset: 500, limit: 25 })
+    expect(beyond).toMatchObject({ jobs: [], total: all.jobs.length })
+  })
+
+  it("filters by exact type without narrowing the type list", async () => {
+    const store = await seededStore(30)
+    const api = roleClient(store, "admin", 1)
+    const page = await api.jobsPage({ kind: "metadata_verify", limit: 25 })
+    expect(page.total).toBe(31)
+    expect(page.jobs).toHaveLength(25)
+    expect(new Set(page.jobs.map((j) => j.kind))).toEqual(
+      new Set(["metadata_verify"])
+    )
+    expect(page.kinds).toContain("download")
+    const none = await api.jobsPage({ kind: "METADATA_VERIFY", limit: 25 })
+    expect(none).toMatchObject({ jobs: [], total: 0 })
+  })
+
+  it("rejects out-of-range paging", async () => {
+    const api = roleClient(memoryStore(), "admin", 1)
+    await expect(api.jobsPage({ limit: 0 })).rejects.toMatchObject({
+      status: 422,
+    })
+    await expect(api.jobsPage({ limit: 101 })).rejects.toMatchObject({
+      status: 422,
+    })
+    await expect(api.jobsPage({ offset: -1, limit: 5 })).rejects.toMatchObject({
+      status: 422,
+    })
+  })
+
+  it("scopes totals and types to a member's own jobs", async () => {
+    const store = await seededStore(30)
+    const jordan = roleClient(store, "member", 2)
+    const page: JobsListing = await jordan.jobsPage({ limit: 25 })
+    // The admin's 30 extra jobs and seeded history stay out of view.
+    expect(page.total).toBe(page.jobs.length)
+    expect(page.jobs.length).toBeGreaterThan(0)
+    expect(page.jobs.every((j) => j.kind === "download")).toBe(true)
+    expect(page.kinds).toEqual(["download"])
+    expect(
+      await jordan.jobsPage({ kind: "metadata_verify", limit: 25 })
+    ).toMatchObject({ jobs: [], total: 0, kinds: ["download"] })
+    for (const j of page.jobs) expect(j).not.toHaveProperty("user_id")
+  })
+
+  it("labels ranges, types and pages", () => {
+    expect(jobsRangeLabel(0, 25, 60)).toBe("1–25 of 60")
+    expect(jobsRangeLabel(50, 10, 60)).toBe("51–60 of 60")
+    expect(jobsRangeLabel(0, 0, 0)).toBe("0 of 0")
+    expect(jobKindLabel("discography_sync")).toBe("Discography sync")
+    expect(jobKindLabel("DOWNLOAD")).toBe("Download")
+    expect(
+      jobKindOptions(["link_health", "download"], "recycle_purge").map(
+        (o) => o.label
+      )
+    ).toEqual(["Download", "Link health", "Recycle purge"])
+  })
+
+  it("steps back from a page that was pruned empty", () => {
+    expect(jobsPageFallback(0, 0, 0)).toBeNull()
+    expect(jobsPageFallback(25, 3, 28)).toBeNull()
+    // Page 3 emptied and only 30 left: go to page 2.
+    expect(jobsPageFallback(50, 0, 30)).toBe(25)
+    // Everything gone: back to the first page.
+    expect(jobsPageFallback(75, 0, 0)).toBe(0)
+    // A server that claims more but answers nothing never loops forward.
+    expect(jobsPageFallback(50, 0, 80)).toBe(25)
+  })
+})
+
+describe("job runs", () => {
+  const run = (attempt: number, minute: number) => ({
+    attempt,
+    started_at: `2026-01-01T00:${String(minute).padStart(2, "0")}:00Z`,
+  })
+
+  it("numbers runs by position and flags only a drop back to 1", () => {
+    const numbered = numberRuns([
+      run(1, 0),
+      run(2, 1),
+      run(1, 5),
+      run(2, 6),
+      run(1, 9),
+    ])
+    expect(numbered.map((r) => r.number)).toEqual([1, 2, 3, 4, 5])
+    expect(numbered.map((r) => r.restarted)).toEqual([
+      false,
+      false,
+      true,
+      false,
+      true,
+    ])
+    const keys = numbered.map((r) => r.key)
+    expect(new Set(keys).size).toBe(keys.length)
+  })
+
+  it("doesn't call repeated attempt numbers a restart", () => {
+    // Provider or quota deferrals and worker shutdowns repeat a number.
+    const deferred = numberRuns([run(1, 0), run(1, 3), run(2, 4), run(2, 7)])
+    expect(deferred.map((r) => r.number)).toEqual([1, 2, 3, 4])
+    expect(deferred.map((r) => r.restarted)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ])
+    // Only a strict drop back to 1 counts, not 3 → 2.
+    expect(
+      numberRuns([run(2, 0), run(3, 1), run(2, 2), run(1, 3)]).map(
+        (r) => r.restarted
+      )
+    ).toEqual([false, false, false, true])
+    const keys = deferred.map((r) => r.key)
+    expect(new Set(keys).size).toBe(keys.length)
+  })
+
+  it("restarts the simulated attempt count after a retry", async () => {
+    const store = memoryStore()
+    const api = roleClient(store, "admin", 1)
+    const { jobs } = await api.jobs()
+    const sync = jobs.find((j) => j.kind === "discography_sync")!
+    const { items } = await api.jobRuns(sync.id)
+    expect(items.map((r) => r.attempt)).toEqual([1, 2, 1])
+    expect(items.at(-1)!.status).toBe("running")
+    const started = items.map((r) => r.started_at)
+    expect(started).toEqual([...started].sort())
+    expect(sync.warnings!.length).toBeGreaterThan(1)
+
+    // Jinx failed after three tries, with a warning from the last one.
+    const jinx = jobs.find((j) => j.title.includes("Jinx"))!
+    expect((await api.jobRuns(jinx.id)).items.map((r) => r.attempt)).toEqual([
+      1, 2, 3,
+    ])
+    const edit = (change: (job: Job) => void) => {
+      const state = JSON.parse(store.getItem("k")!) as { jobs: Job[] }
+      change(state.jobs.find((j) => j.id === jinx.id)!)
+      store.setItem("k", JSON.stringify(state))
+    }
+    edit((j) => (j.warnings = ["Track 4 was only available in 16-bit."]))
+    await api.jobAction(jinx.id, "retry")
+    // Like the server, a retry clears the job's counter, start and warnings.
+    expect((await api.jobs()).jobs.find((j) => j.id === jinx.id)).toMatchObject(
+      { status: "queued", attempts: 0, started_at: null, warnings: [] }
+    )
+
+    // The worker picks it up now.
+    const startedNow = new Date().toISOString()
+    edit((j) => {
+      j.status = "running"
+      j.started_at = startedNow
+    })
+    const after = (await api.jobRuns(jinx.id)).items
+    expect(after.map((r) => r.attempt)).toEqual([1, 2, 3, 1])
+    expect(after.at(-1)!.started_at).toBe(startedNow)
+    const afterStarts = after.map((r) => r.started_at)
+    expect(afterStarts).toEqual([...afterStarts].sort())
+    expect(numberRuns(after).map((r) => [r.number, r.restarted])).toEqual([
+      [1, false],
+      [2, false],
+      [3, false],
+      [4, true],
+    ])
+    const listed = (await api.jobs()).jobs.find((j) => j.id === jinx.id)!
+    expect(listed).not.toHaveProperty("retry_base")
   })
 })

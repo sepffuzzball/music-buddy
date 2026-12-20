@@ -288,7 +288,12 @@ export function useUpdateUser() {
       c.updateUser(vars.id, vars.patch),
     {
       invalidates: [libraryKeys.users],
-      success: (_r, vars) => `Saved ${vars.name}`,
+      success: (_r, vars) =>
+        vars.patch.plex_login_granted === true
+          ? `${vars.name} can sign in now`
+          : vars.patch.plex_login_granted === false
+            ? `${vars.name} can no longer sign in`
+            : `Saved ${vars.name}`,
     }
   )
 }

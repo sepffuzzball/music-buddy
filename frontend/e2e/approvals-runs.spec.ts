@@ -81,6 +81,81 @@ async function checkLayout(page: Page, theme: Theme) {
   expect(overflow).toBeLessThanOrEqual(1)
 }
 
+const LIBRARY_KEY = "musicbuddy.demo-library"
+
+/**
+ * Adds `count` old, finished metadata checks to the simulated library (test
+ * only; the demo seed stays small). The oldest one failed, so it has a
+ * Retry control. Returns how many jobs the admin now sees.
+ */
+async function addOldJobs(page: Page, count: number) {
+  return page.evaluate(
+    ([key, n]) => {
+      const state = JSON.parse(sessionStorage.getItem(key as string)!) as {
+        nextId: number
+        jobs: Record<string, unknown>[]
+      }
+      for (let i = 0; i < (n as number); i++) {
+        const created = new Date(Date.UTC(2020, 0, 1) - i * 60_000)
+        state.jobs.push({
+          id: state.nextId++,
+          kind: "metadata_verify",
+          title: `Old check ${i + 1}`,
+          status: i === (n as number) - 1 ? "failed" : "done",
+          progress: 100,
+          error: null,
+          created_at: created.toISOString(),
+          finished_at: created.toISOString(),
+        })
+      }
+      sessionStorage.setItem(key as string, JSON.stringify(state))
+      return state.jobs.length
+    },
+    [LIBRARY_KEY, count] as const
+  )
+}
+
+/** Drops the added checks again, except the failed oldest one. */
+async function pruneOldJobs(page: Page) {
+  return page.evaluate((key) => {
+    const state = JSON.parse(sessionStorage.getItem(key)!) as {
+      jobs: { title: string; status: string }[]
+    }
+    state.jobs = state.jobs.filter(
+      (j) => !j.title.startsWith("Old check ") || j.status === "failed"
+    )
+    sessionStorage.setItem(key, JSON.stringify(state))
+    return state.jobs.length
+  }, LIBRARY_KEY)
+}
+
+/** Patches one stored job (found by title) in the simulated library. */
+async function editJob(
+  page: Page,
+  title: RegExp,
+  patch: Record<string, unknown>
+) {
+  await page.evaluate(
+    ([key, source, flags, fields]) => {
+      const state = JSON.parse(sessionStorage.getItem(key)!) as {
+        jobs: Record<string, unknown>[]
+      }
+      const pattern = new RegExp(source, flags)
+      Object.assign(
+        state.jobs.find((j) => pattern.test(String(j.title)))!,
+        fields
+      )
+      sessionStorage.setItem(key, JSON.stringify(state))
+    },
+    [LIBRARY_KEY, title.source, title.flags, patch] as const
+  )
+}
+
+async function pickJobType(page: Page, name: string) {
+  await page.getByRole("combobox", { name: "Job type" }).click()
+  await page.getByRole("option", { name, exact: true }).click()
+}
+
 for (const theme of ["light", "dark"] as const) {
   test.describe(`${theme} theme`, () => {
     test("monitoring waits for an admin, and a quota toasts", async ({
@@ -185,6 +260,231 @@ for (const theme of ["light", "dark"] as const) {
       })
       // Runs are only fetched for rows that were opened.
       expect(runRequests).toBeLessThanOrEqual(2)
+    })
+
+    test("jobs page through a long history and filter by type", async ({
+      page,
+    }, info) => {
+      await seed(page, theme)
+      await page.goto("/jobs")
+      await expect(
+        page.getByRole("row", { name: /Crumb – Jinx/ })
+      ).toBeVisible()
+      const total = await addOldJobs(page, 40)
+      await page.reload()
+
+      const range = page.getByTestId("jobs-range")
+      const prev = page.getByRole("button", { name: "Previous page" })
+      const next = page.getByRole("button", { name: "Next page" })
+      const table = page.getByRole("table", { name: "Jobs" })
+      const rows = table.locator("tbody > tr")
+      await expect(range).toHaveText(`1–25 of ${total}`)
+      await expect(rows).toHaveCount(25)
+      await expect(prev).toBeDisabled()
+      await expect(next).toBeEnabled()
+      await checkLayout(page, theme)
+
+      await next.click()
+      await expect(range).toHaveText(`26–50 of ${total}`)
+      await expect(prev).toBeEnabled()
+      await expect(page.getByRole("row", { name: /Crumb – Jinx/ })).toHaveCount(
+        0
+      )
+      await next.click()
+      await expect(range).toHaveText(`51–${total} of ${total}`)
+      await expect(next).toBeDisabled()
+      await expect(
+        page.getByRole("row", { name: /Old check 40/ })
+      ).toBeVisible()
+
+      // Filtering starts over on the first page, with readable type names.
+      await page.getByRole("combobox", { name: "Job type" }).click()
+      for (const name of ["All types", "Discography sync", "Link health"]) {
+        await expect(
+          page.getByRole("option", { name, exact: true })
+        ).toBeVisible()
+      }
+      await expect(page.getByRole("option", { name: /_/ })).toHaveCount(0)
+      await page.keyboard.press("Escape")
+      await pickJobType(page, "Link health")
+      await expect(range).toHaveText("1–1 of 1")
+      await expect(rows).toHaveCount(1)
+      await expect(
+        table.getByRole("row", { name: /Link health/ })
+      ).toBeVisible()
+      await expect(prev).toBeDisabled()
+      await expect(next).toBeDisabled()
+      await pickJobType(page, "Metadata verify")
+      await expect(range).toHaveText("1–25 of 41")
+      await next.click()
+      await expect(range).toHaveText("26–41 of 41")
+      await pickJobType(page, "All types")
+      await expect(range).toHaveText(`1–25 of ${total}`)
+      await checkLayout(page, theme)
+      await page.screenshot({
+        path: info.outputPath("jobs-paged.png"),
+        fullPage: true,
+      })
+
+      // Jobs pruned under the last page: it steps back to one with rows.
+      await next.click()
+      await next.click()
+      await expect(range).toHaveText(`51–${total} of ${total}`)
+      const left = await pruneOldJobs(page)
+      await page
+        .getByRole("button", { name: "Retry Old check 40", exact: true })
+        .click()
+      await expect(page.getByText("Retrying: Old check 40")).toBeVisible()
+      await expect(range).toHaveText(`1–${left} of ${left}`)
+      await expect(prev).toBeDisabled()
+      await expect(next).toBeDisabled()
+      await expect(
+        page.getByRole("row", { name: /Old check 40/ })
+      ).toBeVisible()
+    })
+
+    test("noisy warnings fold away and attempt restarts are flagged", async ({
+      page,
+    }, info) => {
+      await seed(page, theme)
+      await page.goto("/jobs")
+      const sync = page.getByRole("row", { name: /^Discography sync/ })
+      const warnings = sync.getByRole("list", {
+        name: "Warnings for Discography sync",
+      })
+      await expect(warnings.getByRole("listitem")).toHaveCount(1)
+      await expect(warnings).toContainText("MusicBrainz answered 503")
+      const more = sync.getByRole("button", {
+        name: "Show 2 more warnings for Discography sync",
+      })
+      await expect(more).toHaveText("Show 2 more")
+      await expect(more).toHaveAttribute("aria-expanded", "false")
+      await more.focus()
+      await page.keyboard.press("Enter")
+      await expect(warnings.getByRole("listitem")).toHaveCount(3)
+      // Expanded warnings keep their full text.
+      await expect(warnings.getByRole("listitem").nth(2)).toHaveText(
+        "Warning: Crumb's discography changed since the last sync (2 new singles), so the release calendar was rebuilt from scratch."
+      )
+      const hide = sync.getByRole("button", {
+        name: "Hide extra warnings for Discography sync",
+      })
+      await expect(hide).toHaveAttribute("aria-expanded", "true")
+      await expect(hide).toHaveText("Hide")
+      await checkLayout(page, theme)
+      await page.screenshot({ path: info.outputPath("jobs-warnings.png") })
+      await hide.click()
+      await expect(warnings.getByRole("listitem")).toHaveCount(1)
+      // One warning: nothing to fold.
+      await expect(
+        page
+          .getByRole("row", { name: /Introvert/ })
+          .getByRole("button", { name: /^Show \d+ more/ })
+      ).toHaveCount(0)
+
+      // Two failures, then a retry whose attempt count drops back to 1:
+      // numbered by position (oldest first), the restart flagged neutrally.
+      await sync
+        .getByRole("button", { name: "Show attempts for Discography sync" })
+        .click()
+      const attempts = page.getByRole("region", {
+        name: "Attempts for Discography sync",
+      })
+      const items = attempts.getByRole("listitem")
+      await expect(items).toHaveCount(3)
+      for (const [i, n] of ["#1", "#2", "#3"].entries()) {
+        await expect(items.nth(i)).toContainText(n)
+      }
+      await expect(items.nth(0)).toContainText("HTTP 503")
+      await expect(items.nth(2)).toContainText("Attempt count restarted")
+      await expect(items.nth(2).getByText("Running")).toBeVisible()
+      await expect(items.nth(1)).not.toContainText("Attempt count restarted")
+      await expect(attempts).not.toContainText(/manual/i)
+      // The job's own counter keeps its meaning (this retry cycle).
+      if (info.project.name === "desktop") {
+        await expect(sync.getByRole("cell").nth(4)).toHaveText("1")
+      }
+      await checkLayout(page, theme)
+      await page.screenshot({ path: info.outputPath("jobs-retried.png") })
+    })
+
+    test("repeated attempt numbers aren't restarts; open attempts follow the job", async ({
+      page,
+    }) => {
+      await seed(page, theme)
+      await page.goto("/jobs")
+      await expect(
+        page.getByRole("row", { name: /Crumb – Jinx/ })
+      ).toBeVisible()
+      const now = Date.now()
+      const at = (minutesAgo: number) =>
+        new Date(now - minutesAgo * 60_000).toISOString()
+      // A deferral (quota, provider pause, worker shutdown) repeats attempt 1.
+      await editJob(page, /Introvert/, {
+        runs: [
+          {
+            attempt: 1,
+            status: "deferred",
+            error: "Daily track cap reached. Downloads resume tomorrow.",
+            started_at: at(30),
+            finished_at: at(30),
+          },
+          {
+            attempt: 1,
+            status: "deferred",
+            error: "Worker shut down; trying again.",
+            started_at: at(20),
+            finished_at: at(20),
+          },
+        ],
+      })
+      await page.reload()
+      const introvert = page.getByRole("row", { name: /Introvert/ })
+      await introvert
+        .getByRole("button", { name: /^Show attempts for/ })
+        .click()
+      const waiting = page
+        .getByRole("region", { name: /^Attempts for .*Introvert/ })
+        .getByRole("listitem")
+      await expect(waiting).toHaveCount(2)
+      await expect(waiting.nth(0)).toContainText("#1")
+      await expect(waiting.nth(1)).toContainText("#2")
+      await expect(waiting.nth(1)).toContainText("Worker shut down")
+      await expect(
+        page.getByText("Attempt count restarted", { exact: true })
+      ).toHaveCount(0)
+
+      // Jinx's open attempts refresh as it's retried and picked up again.
+      const jinx = page.getByRole("row", { name: /Crumb – Jinx/ })
+      await jinx
+        .getByRole("button", { name: "Show attempts for Crumb – Jinx" })
+        .click()
+      const runs = page
+        .getByRole("region", { name: "Attempts for Crumb – Jinx" })
+        .getByRole("listitem")
+      await expect(runs).toHaveCount(3)
+      await jinx.getByRole("button", { name: "Retry Crumb – Jinx" }).click()
+      await expect(jinx.getByText("Queued", { exact: true })).toBeVisible()
+      await editJob(page, /Crumb – Jinx/, {
+        status: "running",
+        started_at: at(0),
+      })
+      // Any job refresh (here another job's action) brings the new state.
+      await page
+        .getByRole("row", { name: /^Recycle purge/ })
+        .getByRole("button", { name: "Pause Recycle purge" })
+        .click()
+      await expect(page.getByText("Paused: Recycle purge")).toBeVisible()
+      await expect(runs).toHaveCount(4)
+      await expect(runs.nth(3)).toContainText("#4")
+      await expect(runs.nth(3)).toContainText("Attempt count restarted")
+      await expect(runs.nth(3).getByText("Running")).toBeVisible()
+      const starts = await runs
+        .locator("time")
+        .evaluateAll((els) => els.map((e) => e.getAttribute("datetime")!))
+      expect(starts).toHaveLength(4)
+      expect(starts).toEqual([...starts].sort())
+      await checkLayout(page, theme)
     })
 
     test("approve past quota toasts; rejected downloads can't be retried", async ({

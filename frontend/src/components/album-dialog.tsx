@@ -12,7 +12,7 @@ import {
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Separator } from "@/components/ui/separator"
 import { tracklists } from "@/demo"
-import { useContent } from "@/hooks/use-content"
+import { useLibraryContent } from "@/hooks/use-content"
 import { formatBytes, formatDuration, timeAgo } from "@/lib/format"
 import { inLibrary, qualityLabel } from "@/lib/library"
 
@@ -40,7 +40,7 @@ export function AlbumDialog({
   albumId: string | null
   onOpenChange: (open: boolean) => void
 }) {
-  const { albums } = useContent()
+  const { albums } = useLibraryContent()
   const album = albumId ? albums.find((a) => a.id === albumId) : undefined
   const tracks = album ? tracklists[album.id] : undefined
   const owned = album ? inLibrary(album) : false

@@ -27,6 +27,7 @@ from musicbuddy.db.music import (
 )
 from musicbuddy.jobs.registry import PRIORITY
 from musicbuddy.providers.plex import PlexAccount
+from musicbuddy.providers.tidal import FakeSourceProvider
 
 
 def _admin_login(client: TestClient) -> tuple[str, int]:
@@ -244,6 +245,9 @@ def test_member_patch_approval_keeps_artist_unchanged_and_reuses_job(
     _admin_login(client)
     member_client, member_csrf, member_id = _member_login(app, fake_provider)
     headers = mutation_headers(member_csrf)
+    app.state.tidal_source_factory = lambda db, settings: FakeSourceProvider(
+        artists=[{"id": "42102", "name": "Already Monitored"}]
+    )
 
     with app.state.session_factory() as db:
         user = db.get(User, member_id)

@@ -8,8 +8,8 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import func, select
+from pydantic import BaseModel, Field, StrictBool, ValidationError, field_validator
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from musicbuddy.api import access
@@ -20,7 +20,7 @@ from musicbuddy.core.config import Settings
 from musicbuddy.core.notify import notify
 from musicbuddy.core.security import utcnow
 from musicbuddy.core.settings_store import AppSettings
-from musicbuddy.db.models import User
+from musicbuddy.db.models import User, UserSession
 from musicbuddy.db.music import (
     Album,
     Artist,
@@ -41,6 +41,14 @@ class UserPatchIn(BaseModel):
     needs_approval: bool | None = None
     quota_artists_week: int | None = Field(default=None, ge=0)
     quota_gb_week: int | None = Field(default=None, ge=0)
+    plex_login_granted: StrictBool | None = None
+
+    @field_validator("plex_login_granted")
+    @classmethod
+    def _plex_login_granted_not_null(cls, value: bool | None) -> bool | None:
+        if value is None:
+            raise ValueError("plex_login_granted cannot be null")
+        return value
 
 
 class UsageTodayOut(BaseModel):
@@ -391,6 +399,8 @@ def decide_approval(
             approvals.approve(db, current, job)
     except approvals.NotPendingApproval as exc:
         raise HTTPException(status_code=409, detail="Not pending approval") from exc
+    except approvals.ArtistConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except quota.QuotaExceeded as exc:
         raise HTTPException(
             status_code=409, detail="Member's weekly quota reached"
@@ -410,14 +420,48 @@ def decide_approval(
 def patch_user(
     user_id: int,
     payload: UserPatchIn,
+    request: Request,
     db: Session = Depends(access.database),
     _admin: User = Depends(access.admin),
 ) -> AdminUserOut:
-    user = db.get(User, user_id)
+    user = db.execute(
+        select(User)
+        .where(User.id == user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
 
+    settings: Settings = request.app.state.settings
     fields = payload.model_fields_set
+    if "plex_login_granted" in fields:
+        value = payload.plex_login_granted
+        if value is None:
+            raise HTTPException(
+                status_code=422, detail="plex_login_granted cannot be null"
+            )
+        account_id = user.plex_account_id
+        if (
+            user.disabled
+            or user.auth_source != "plex"
+            or account_id is None
+            or isinstance(account_id, bool)
+            or account_id <= 0
+            or account_id in settings.plex_eligible_ids
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Plex login grant cannot be changed for this user",
+            )
+        if value:
+            user.plex_login_granted = True
+            user.role = "member"
+        else:
+            user.plex_login_granted = False
+            user.plex_token_encrypted = None
+            db.execute(delete(UserSession).where(UserSession.user_id == user.id))
+
     if "needs_approval" in fields and payload.needs_approval is not None:
         user.needs_approval = payload.needs_approval
     if "quota_artists_week" in fields:
@@ -425,4 +469,4 @@ def patch_user(
     if "quota_gb_week" in fields:
         user.quota_gb_week = payload.quota_gb_week
     db.flush()
-    return serialize_admin_user(user)
+    return serialize_admin_user(user, settings)

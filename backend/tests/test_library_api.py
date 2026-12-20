@@ -33,6 +33,7 @@ from musicbuddy.db.session import create_engine_from_url, make_session_factory
 from musicbuddy.discovery.fake import FakeCatalog
 from musicbuddy.discovery.sources import DiscoveryProviders
 from musicbuddy.providers.plex import PlexAccount
+from musicbuddy.providers.tidal import FakeSourceProvider
 
 ADMIN_MBID = "123e4567-e89b-12d3-a456-426614174000"
 
@@ -71,6 +72,13 @@ def _member_login(app: Any, fake_provider: Any) -> tuple[TestClient, str, int]:
     session = member_client.get("/api/session").json()
     assert session["user"]["role"] == "member"
     return member_client, str(session["csrf"]), int(session["user"]["id"])
+
+
+def _install_tidal_artists(app: Any, artists: dict[str, str]) -> None:
+    rows = [{"id": tidal_id, "name": name} for tidal_id, name in artists.items()]
+    app.state.tidal_source_factory = lambda db, settings: FakeSourceProvider(
+        artists=rows
+    )
 
 
 def _seed_library(app: Any) -> dict[str, int]:
@@ -319,6 +327,13 @@ def test_admin_mutations_persist_and_member_is_forbidden(
 ) -> None:
     csrf, admin_id = _admin_login(client)
     headers = mutation_headers(csrf)
+    _install_tidal_artists(
+        app,
+        {
+            "777001": "New Artist",
+            "777004": "Member Artist",
+        },
+    )
 
     created = client.post(
         "/api/library/artists",
@@ -1216,6 +1231,13 @@ def test_member_artist_quota_is_enforced_and_admins_are_exempt(
     csrf, _ = _admin_login(client)
     member_client, member_csrf, member_id = _member_login(app, fake_provider)
     member_headers = mutation_headers(member_csrf)
+    _install_tidal_artists(
+        app,
+        {
+            "920003": "Blocked Artist",
+            "920004": "Admin Artist",
+        },
+    )
 
     with app.state.session_factory() as db:
         user = db.get(User, member_id)
@@ -1267,6 +1289,14 @@ def test_add_artist_status_approval_and_discography_sync(
 
     csrf, admin_id = _admin_login(client)
     headers = mutation_headers(csrf)
+    _install_tidal_artists(
+        app,
+        {
+            "930001": "Queued Artist",
+            "930002": "Existing Unmonitored",
+            "930003": "Direct Member Artist",
+        },
+    )
 
     first = client.post(
         "/api/library/artists",
@@ -1563,3 +1593,401 @@ def test_job_runs_endpoint_returns_history_and_enforces_auth(
     assert admin_own.status_code == 200
     assert admin_own.json() == {"items": []}
     assert member_client.get("/api/jobs/999999/runs").status_code == 404
+
+
+def test_list_jobs_paginates_filters_reports_kinds_and_hides_other_users(
+    client: TestClient, app: Any, fake_provider: Any
+) -> None:
+    _, admin_id = _admin_login(client)
+    member_client, _member_csrf, member_id = _member_login(app, fake_provider)
+    app.state.settings.downloads_enabled = True
+
+    base = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    with app.state.session_factory() as db:
+        jobs = {
+            "a1": Job(
+                kind="download",
+                user_id=admin_id,
+                status="queued",
+                priority=0,
+                payload={"tidal_id": "110001"},
+                created_at=base,
+            ),
+            "m1": Job(
+                kind="download",
+                user_id=member_id,
+                status="queued",
+                priority=0,
+                payload={"tidal_id": "110002"},
+                created_at=base,
+            ),
+            "a2": Job(
+                kind="import",
+                user_id=admin_id,
+                status="queued",
+                priority=0,
+                payload={},
+                created_at=base,
+            ),
+            "a3": Job(
+                kind="monitor_artist",
+                user_id=admin_id,
+                status="queued",
+                priority=0,
+                payload={},
+                created_at=base,
+            ),
+            "m2": Job(
+                kind="listen_import",
+                user_id=member_id,
+                status="queued",
+                priority=0,
+                payload={},
+                created_at=base,
+            ),
+            "a4": Job(
+                kind="download",
+                user_id=admin_id,
+                status="queued",
+                priority=0,
+                payload={"tidal_id": "110003"},
+                created_at=base - timedelta(minutes=1),
+            ),
+            "a5": Job(
+                kind="import",
+                user_id=admin_id,
+                status="queued",
+                priority=0,
+                payload={},
+                created_at=base - timedelta(minutes=2),
+            ),
+            "m3": Job(
+                kind="download",
+                user_id=member_id,
+                status="queued",
+                priority=0,
+                payload={"tidal_id": "110004"},
+                created_at=base - timedelta(minutes=2),
+            ),
+        }
+        db.add_all(jobs.values())
+        db.flush()
+        ids = {label: int(job.id) for label, job in jobs.items()}
+        times = {label: job.created_at for label, job in jobs.items()}
+        db.commit()
+
+    admin_labels = ["a1", "m1", "a2", "a3", "m2", "a4", "a5", "m3"]
+    all_kinds = ["download", "import", "listen_import", "monitor_artist"]
+    expected_admin_ids = [
+        ids[label]
+        for label in sorted(
+            admin_labels,
+            key=lambda label: (times[label], ids[label]),
+            reverse=True,
+        )
+    ]
+
+    full = client.get("/api/jobs")
+    assert full.status_code == 200, full.text
+    full_payload = full.json()
+    assert full_payload["downloads_enabled"] is True
+    assert full_payload["total"] == len(admin_labels)
+    assert full_payload["kinds"] == all_kinds
+    assert [item["id"] for item in full_payload["jobs"]] == expected_admin_ids
+
+    # Pages split the same-created_at group at every boundary without overlap or gaps.
+    offsets = (0, 2, 4, 6)
+    pages = [
+        client.get("/api/jobs", params={"limit": 2, "offset": offset}) for offset in offsets
+    ]
+    page_ids = [[item["id"] for item in page.json()["jobs"]] for page in pages]
+    for page in pages:
+        assert page.status_code == 200, page.text
+        payload = page.json()
+        assert payload["total"] == len(admin_labels)
+        assert payload["kinds"] == all_kinds
+    assert all(len(page_ids[index]) == 2 for index in range(4))
+    flattened = [job_id for page in page_ids for job_id in page]
+    assert len(flattened) == len(set(flattened))
+    assert flattened == expected_admin_ids
+    assert times["m2"] == times["a3"] and times["a3"] == times["a2"]
+    assert page_ids[0][1] == ids["a3"] and page_ids[1][0] == ids["a2"]
+    beyond = client.get("/api/jobs", params={"limit": 2, "offset": 99}).json()
+    assert beyond["jobs"] == []
+    assert beyond["total"] == len(admin_labels)
+    assert beyond["kinds"] == all_kinds
+
+    admin_downloads = client.get("/api/jobs", params={"kind": "download"}).json()
+    admin_download_ids = {ids[label] for label in ("a1", "m1", "a4", "m3")}
+    assert admin_downloads["total"] == 4
+    assert admin_downloads["kinds"] == all_kinds
+    assert {item["id"] for item in admin_downloads["jobs"]} == admin_download_ids
+    assert all(item["kind"] == "download" for item in admin_downloads["jobs"])
+
+    admin_no_match = client.get("/api/jobs", params={"kind": "does_not_exist"})
+    assert admin_no_match.status_code == 200
+    assert admin_no_match.json()["jobs"] == []
+    assert admin_no_match.json()["total"] == 0
+    assert admin_no_match.json()["kinds"] == all_kinds
+
+    # A member sees only their own jobs, counts and kinds across every page.
+    member_labels = ["m1", "m2", "m3"]
+    expected_member_ids = [
+        ids[label]
+        for label in sorted(
+            member_labels,
+            key=lambda label: (times[label], ids[label]),
+            reverse=True,
+        )
+    ]
+    member_kinds = ["download", "listen_import"]
+    member_full = member_client.get("/api/jobs")
+    assert member_full.status_code == 200, member_full.text
+    member_full_payload = member_full.json()
+    assert member_full_payload["total"] == 3
+    assert member_full_payload["kinds"] == member_kinds
+    assert [item["id"] for item in member_full_payload["jobs"]] == expected_member_ids
+    assert set(expected_member_ids) == {ids["m1"], ids["m2"], ids["m3"]}
+    assert not (
+        {ids[label] for label in admin_labels if label.startswith("a")}
+        & set(expected_member_ids)
+    )
+
+    member_pages = [
+        member_client.get("/api/jobs", params={"limit": 1, "offset": offset})
+        for offset in (0, 1, 2)
+    ]
+    member_page_ids: list[list[int]] = []
+    for page in member_pages:
+        assert page.status_code == 200, page.text
+        payload = page.json()
+        assert payload["total"] == 3
+        assert payload["kinds"] == member_kinds
+        member_page_ids.append([item["id"] for item in payload["jobs"]])
+    flattened_member = [job_id for page in member_page_ids for job_id in page]
+    assert len(flattened_member) == len(set(flattened_member))
+    assert flattened_member == expected_member_ids
+
+    member_downloads = member_client.get("/api/jobs", params={"kind": "download"}).json()
+    assert member_downloads["total"] == 2
+    assert member_downloads["kinds"] == member_kinds
+    assert {item["id"] for item in member_downloads["jobs"]} == {ids["m1"], ids["m3"]}
+
+    member_admin_kind = member_client.get("/api/jobs", params={"kind": "import"}).json()
+    assert member_admin_kind["jobs"] == []
+    assert member_admin_kind["total"] == 0
+    assert member_admin_kind["kinds"] == member_kinds
+
+    member_no_match = member_client.get(
+        "/api/jobs", params={"kind": "does_not_exist"}
+    ).json()
+    assert member_no_match["jobs"] == []
+    assert member_no_match["total"] == 0
+    assert member_no_match["kinds"] == member_kinds
+
+    for params in (
+        {"kind": ""},
+        {"kind": "   "},
+        {"kind": "x" * 65},
+        {"limit": 0},
+        {"limit": 101},
+        {"offset": -1},
+    ):
+        invalid = client.get("/api/jobs", params=params)
+        assert invalid.status_code == 422, (params, invalid.text)
+
+
+def test_job_runs_ordered_chronologically_across_manual_retry(
+    client: TestClient, app: Any
+) -> None:
+    csrf, admin_id = _admin_login(client)
+    headers = mutation_headers(csrf)
+    app.state.settings.downloads_enabled = True
+
+    base = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    with app.state.session_factory() as db:
+        job = Job(
+            kind="download",
+            user_id=admin_id,
+            status="failed",
+            priority=0,
+            payload={"tidal_id": "970002"},
+            progress=10,
+            error="third boom",
+            attempts=3,
+            started_at=base + timedelta(minutes=2),
+            finished_at=base + timedelta(minutes=3),
+        )
+        db.add(job)
+        db.flush()
+        job_id = int(job.id)
+        db.add_all(
+            [
+                JobRun(
+                    job_id=job_id,
+                    attempt=1,
+                    claim_token="cycle-one-1",
+                    status="failed",
+                    error="first boom",
+                    started_at=base,
+                    finished_at=base + timedelta(minutes=1),
+                ),
+                JobRun(
+                    job_id=job_id,
+                    attempt=2,
+                    claim_token="cycle-one-2",
+                    status="failed",
+                    error="second boom",
+                    started_at=base + timedelta(minutes=1),
+                    finished_at=base + timedelta(minutes=2),
+                ),
+                JobRun(
+                    job_id=job_id,
+                    attempt=3,
+                    claim_token="cycle-one-3",
+                    status="failed",
+                    error="third boom",
+                    started_at=base + timedelta(minutes=2),
+                    finished_at=base + timedelta(minutes=3),
+                ),
+            ]
+        )
+        db.commit()
+
+    first = client.get(f"/api/jobs/{job_id}/runs")
+    assert first.status_code == 200, first.text
+    first_items = first.json()["items"]
+    assert [item["attempt"] for item in first_items] == [1, 2, 3]
+    assert [item["error"] for item in first_items] == [
+        "first boom",
+        "second boom",
+        "third boom",
+    ]
+
+    retried = client.post(f"/api/jobs/{job_id}/retry", headers=headers)
+    assert retried.status_code == 200, retried.text
+    with app.state.session_factory() as db:
+        row = db.get(Job, job_id)
+        assert row is not None
+        assert row.status == "queued"
+        assert row.attempts == 0
+
+    with app.state.session_factory() as db:
+        db.add_all(
+            [
+                JobRun(
+                    job_id=job_id,
+                    attempt=1,
+                    claim_token="cycle-two-1",
+                    status="failed",
+                    error="retry first boom",
+                    started_at=base + timedelta(minutes=10),
+                    finished_at=base + timedelta(minutes=11),
+                ),
+                JobRun(
+                    job_id=job_id,
+                    attempt=2,
+                    claim_token="cycle-two-2",
+                    status="done",
+                    error=None,
+                    started_at=base + timedelta(minutes=11),
+                    finished_at=base + timedelta(minutes=12),
+                ),
+            ]
+        )
+        db.commit()
+
+    after_retry = client.get(f"/api/jobs/{job_id}/runs")
+    assert after_retry.status_code == 200, after_retry.text
+    items = after_retry.json()["items"]
+    assert [item["attempt"] for item in items] == [1, 2, 3, 1, 2]
+    assert [item["status"] for item in items] == [
+        "failed",
+        "failed",
+        "failed",
+        "failed",
+        "done",
+    ]
+    started_at_values = [datetime.fromisoformat(item["started_at"]) for item in items]
+    assert started_at_values == sorted(started_at_values)
+    assert set(items[0]) == {
+        "attempt",
+        "status",
+        "error",
+        "started_at",
+        "finished_at",
+    }
+    assert items[-1]["error"] is None
+
+
+def test_manual_retry_clears_stale_warnings_and_preserves_extra_and_runs(
+    client: TestClient, app: Any
+) -> None:
+    csrf, admin_id = _admin_login(client)
+    headers = mutation_headers(csrf)
+
+    base = datetime(2026, 1, 2, 12, 0, tzinfo=UTC)
+    with app.state.session_factory() as db:
+        failed = Job(
+            kind="import",
+            user_id=admin_id,
+            status="failed",
+            priority=0,
+            payload={},
+            extra={
+                "warnings": ["stale warning"],
+                "recovery": {"stage": "retryable", "kept": 7},
+                "note": "keep me",
+            },
+            progress=10,
+            error="boom",
+            attempts=2,
+            started_at=base,
+            finished_at=base + timedelta(minutes=1),
+        )
+        paused = Job(
+            kind="import",
+            user_id=admin_id,
+            status="paused",
+            priority=0,
+            payload={},
+            extra={"warnings": ["pause warning"], "note": "preserve on resume"},
+            progress=20,
+            attempts=1,
+            started_at=base,
+        )
+        db.add_all([failed, paused])
+        db.flush()
+        db.add(
+            JobRun(
+                job_id=failed.id,
+                attempt=1,
+                claim_token="retry-warning-1",
+                status="failed",
+                error="first boom",
+                started_at=base,
+                finished_at=base + timedelta(minutes=1),
+            )
+        )
+        db.commit()
+        failed_id = int(failed.id)
+        paused_id = int(paused.id)
+
+    retried = client.post(f"/api/jobs/{failed_id}/retry", headers=headers)
+    assert retried.status_code == 200, retried.text
+    with app.state.session_factory() as db:
+        row = db.get(Job, failed_id)
+        assert row is not None
+        assert row.status == "queued"
+        assert row.extra == {"recovery": {"stage": "retryable", "kept": 7}, "note": "keep me"}
+        runs = db.scalars(select(JobRun).where(JobRun.job_id == failed_id)).all()
+        assert len(runs) == 1
+        assert runs[0].error == "first boom"
+
+    resumed = client.post(f"/api/jobs/{paused_id}/resume", headers=headers)
+    assert resumed.status_code == 200, resumed.text
+    with app.state.session_factory() as db:
+        row = db.get(Job, paused_id)
+        assert row is not None
+        assert row.status == "queued"
+        assert row.extra == {"warnings": ["pause warning"], "note": "preserve on resume"}

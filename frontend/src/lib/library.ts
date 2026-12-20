@@ -87,6 +87,80 @@ export function jobActions(status: string): JobAction[] {
 export const isDownloadJob = (job: Pick<Job, "kind">) =>
   job.kind.toLowerCase().startsWith("download")
 
+/** Rows per page on the Jobs page. */
+export const JOBS_PAGE_SIZE = 25
+
+/** "discography_sync" → "Discography sync". */
+export function jobKindLabel(kind: string) {
+  const text = kind.replaceAll("_", " ").trim().toLowerCase()
+  return text ? text.charAt(0).toUpperCase() + text.slice(1) : kind
+}
+
+/**
+ * Job type filter choices, sorted by label. The selected type stays listed
+ * even after its last job is pruned, so the dropdown never shows a blank.
+ */
+export function jobKindOptions(kinds: readonly string[], selected?: string) {
+  const all = new Set(kinds)
+  if (selected) all.add(selected)
+  return [...all]
+    .map((value) => ({ value, label: jobKindLabel(value) }))
+    .sort(
+      (a, b) => a.label.localeCompare(b.label) || a.value.localeCompare(b.value)
+    )
+}
+
+/** "1–25 of 60" for a page starting at `offset` with `count` rows. */
+export function jobsRangeLabel(offset: number, count: number, total: number) {
+  if (count === 0) return `0 of ${total}`
+  const end = offset + count
+  return `${offset + 1}–${end} of ${Math.max(total, end)}`
+}
+
+/**
+ * Where to go when a page came back empty (jobs were pruned or finished
+ * under it): the last page that still has rows, or null to stay put.
+ */
+export function jobsPageFallback(
+  offset: number,
+  count: number,
+  total: number,
+  pageSize = JOBS_PAGE_SIZE
+): number | null {
+  if (count > 0 || offset === 0) return null
+  const last = total > 0 ? Math.floor((total - 1) / pageSize) * pageSize : 0
+  return Math.min(last, Math.max(0, offset - pageSize))
+}
+
+export interface NumberedRun<T> {
+  run: T
+  /** One-based position in the job's history, oldest first. */
+  number: number
+  /** The server's attempt count dropped back to 1 at this run. */
+  restarted: boolean
+  key: string
+}
+
+/**
+ * Numbers a job's runs (oldest first) by position: the server's `attempt`
+ * is not unique within a job. It can repeat (provider or quota deferrals,
+ * a worker shutdown) and starts over at 1 after a retry, so only a strict
+ * drop back to 1 is flagged, without guessing why it happened.
+ */
+export function numberRuns<T extends { attempt: number; started_at: string }>(
+  runs: readonly T[]
+): NumberedRun<T>[] {
+  return runs.map((run, i) => {
+    const prev = runs[i - 1]
+    return {
+      run,
+      number: i + 1,
+      restarted: prev !== undefined && run.attempt === 1 && prev.attempt > 1,
+      key: `${i + 1}:${run.started_at}`,
+    }
+  })
+}
+
 /** Album statuses that mean "not (yet) in the library". */
 const NOT_IN_LIBRARY = new Set([
   "wanted",

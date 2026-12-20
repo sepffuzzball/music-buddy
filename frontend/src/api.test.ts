@@ -95,7 +95,8 @@ describe("fake API (dev demo)", () => {
     expect(s.demo).toBe(true)
     expect(s.user).toMatchObject({ role: "admin", theme: "dark" })
     expect((await api.version()).version).toMatch(/^\d+\.\d+\.\d+/)
-    expect(await api.users()).toHaveLength(3)
+    // Three people who sign in plus three Plex listening profiles.
+    expect(await api.users()).toHaveLength(6)
   })
 
   it("can preview production empty states", async () => {

@@ -31,3 +31,20 @@ export function useContent(): ContentState {
     [demo, library.data, library.isPending, jobs.data, jobs.isPending]
   )
 }
+
+/**
+ * Library-only view for globally mounted surfaces (search, album dialogs).
+ * Skips the unpaged jobs subscription so it never fetches the full job
+ * history; job-derived fields (jobs, queue) are empty here.
+ */
+export function useLibraryContent(): Omit<ContentState, "downloadsEnabled"> {
+  const demo = useIsDemo()
+  const library = useLibrarySnapshot()
+  return React.useMemo(
+    () => ({
+      ...buildContent({ demo, library: library.data, jobs: undefined }),
+      loading: library.isPending,
+    }),
+    [demo, library.data, library.isPending]
+  )
+}
