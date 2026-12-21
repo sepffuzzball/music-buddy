@@ -27,7 +27,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
-import { Avatar, AvatarFallback } from "@/components/ui/avatar"
+import { UserAvatar } from "@/components/user-avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Field, FieldError, FieldLabel } from "@/components/ui/field"
@@ -46,7 +46,6 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 import { useHouseholdUsers, useUpdateUser } from "@/hooks/use-monitoring"
-import { initials } from "@/lib/format"
 import { fieldErrors, parseQuota } from "@/lib/monitoring"
 import { themeLabel } from "@/lib/theme"
 
@@ -260,11 +259,12 @@ function MemberRow({ user, me }: { user: User; me: number }) {
   return (
     <li className="grid gap-4 rounded-xl bg-card p-4 ring-1 ring-foreground/10 md:grid-cols-[minmax(0,1fr)_auto_auto_auto_auto] md:items-center md:gap-6">
       <div className="flex min-w-0 items-center gap-3">
-        <Avatar className="size-9">
-          <AvatarFallback className="bg-muted text-xs font-semibold">
-            {initials(user.name)}
-          </AvatarFallback>
-        </Avatar>
+        <UserAvatar
+          name={user.name}
+          src={user.avatar}
+          className="size-9"
+          fallbackClassName="bg-muted text-xs font-semibold"
+        />
         <div className="flex min-w-0 flex-col gap-1">
           <p className="truncate font-medium">
             {user.name}

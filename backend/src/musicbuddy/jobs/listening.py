@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, func, literal_column, or_, select
+from sqlalchemy import and_, func, literal_column, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
@@ -302,20 +302,29 @@ def _plex_profile_names(
     home_users: list[dict[str, Any]],
     owner_plex_id: int | None,
     owner_info: Any,
-) -> dict[int, tuple[str, str]]:
-    profiles: dict[int, tuple[str, str]] = {}
+) -> dict[int, tuple[str, str, str | None]]:
+    profiles: dict[int, tuple[str, str, str | None]] = {}
 
-    def remember(plex_id: int | None, raw_name: Any, raw_username: Any) -> None:
+    def remember(
+        plex_id: int | None,
+        raw_name: Any,
+        raw_username: Any,
+        raw_thumb: Any,
+    ) -> None:
         if plex_id is None:
             return
         name = str(raw_name).strip() if raw_name not in (None, "") else ""
         username = (
             str(raw_username).strip() if raw_username not in (None, "") else ""
         )
-        current_name, current_username = profiles.get(plex_id, ("", ""))
+        thumb = str(raw_thumb).strip() if raw_thumb not in (None, "") else ""
+        current_name, current_username, current_thumb = profiles.get(
+            plex_id, ("", "", None)
+        )
         profiles[plex_id] = (
             current_name or name,
             current_username or username,
+            current_thumb or (thumb or None),
         )
 
     for user in home_users or []:
@@ -325,15 +334,17 @@ def _plex_profile_names(
             _positive_int_or_none(user.get("plex_account_id")),
             user.get("name"),
             user.get("username"),
+            user.get("thumb"),
         )
     if isinstance(owner_info, dict):
         remember(
             owner_plex_id,
             owner_info.get("name"),
             owner_info.get("username"),
+            owner_info.get("thumb"),
         )
     else:
-        remember(owner_plex_id, None, None)
+        remember(owner_plex_id, None, None, None)
     return profiles
 
 
@@ -358,7 +369,7 @@ def _handle_plex_accounts_sync(db: Session, job: Job, settings: Settings) -> Non
     )
     profiles = _plex_profile_names(home_users or [], owner_plex_id, owner_info)
     for plex_id in sorted(profiles):
-        name, username = profiles[plex_id]
+        name, username, thumb = profiles[plex_id]
         display_name = name or username or str(plex_id)
         stmt = (
             pg_insert(User)
@@ -371,11 +382,18 @@ def _handle_plex_accounts_sync(db: Session, job: Job, settings: Settings) -> Non
                 password_hash=None,
                 plex_account_id=plex_id,
                 plex_token_encrypted=None,
+                plex_thumb=thumb,
                 disabled=False,
             )
             .on_conflict_do_nothing(index_elements=[User.plex_account_id])
         )
         db.execute(stmt)
+        if thumb is not None:
+            db.execute(
+                update(User)
+                .where(User.plex_account_id == plex_id)
+                .values(plex_thumb=thumb, updated_at=User.updated_at)
+            )
     db.commit()
 
     users_by_name = _plex_user_map(home_users or [])

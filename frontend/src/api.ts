@@ -25,6 +25,12 @@ export interface User {
   plex_account_id?: number | null
   /** Admin view only: how (or whether) this person may sign in. */
   login_access?: LoginAccess
+  /**
+   * Plex profile picture, a same-origin image URL (e.g.
+   * /api/users/{id}/avatar?v=<hash>) that answers 404 when it can't be had.
+   * Null without one; older servers omit it.
+   */
+  avatar?: string | null
 }
 
 /**
@@ -390,6 +396,69 @@ export interface LibraryQuery {
   q?: string
   offset?: number
   limit?: number
+}
+
+/** One row of GET /api/library/artists (sorted by name). */
+export interface LibraryArtistSummary {
+  id: number
+  name: string
+  tidal_id: string | null
+  mbid: string | null
+  monitored: boolean
+  policy: string
+  release_types: ReleaseType[]
+  /** Albums of theirs in the library (owned, not wanted). */
+  albums: number
+  cover: string | null
+}
+
+export interface ArtistListing {
+  items: LibraryArtistSummary[]
+  /** Artists matching the filter, across all pages. */
+  total: number
+}
+
+/** A release the calendar expects from this artist. */
+export interface ArtistUpcoming {
+  id: number
+  title: string
+  kind: string
+  /** YYYY-MM-DD, when known. */
+  release_date: string | null
+  status: string
+  tidal_id: string | null
+  cover: string | null
+}
+
+/** GET /api/artists/{id}: the artist page (404 when there is none). */
+export interface ArtistDetail {
+  artist: LibraryArtistSummary
+  owned: LibraryAlbum[]
+  /** Wanted, queued, downloading or failed releases. */
+  missing: LibraryAlbum[]
+  upcoming: ArtistUpcoming[]
+}
+
+export interface ArtistTopTrack {
+  id: string
+  title: string
+  url: string
+  album: string | null
+  /** Seconds. */
+  duration: number | null
+}
+
+/**
+ * GET /api/artists/{id}/tidal: extras from TIDAL. 400 when the shared
+ * download account isn't linked, 503 while TIDAL rate limits, 502 when
+ * TIDAL fails. `linked` is false when the artist has no TIDAL match.
+ */
+export interface ArtistTidal {
+  linked: boolean
+  image: string | null
+  bio: string | null
+  top_tracks: ArtistTopTrack[]
+  tidal_url: string | null
 }
 
 export interface Job {
@@ -985,6 +1054,19 @@ export function createApiClient(transport: Transport) {
           limit: String(limit),
         }).toString()}`
       ),
+    /** One page of library artists by name; limit is 1-100. */
+    artists: ({ q = "", offset = 0, limit = 50 }: LibraryQuery = {}) =>
+      request<ArtistListing>(
+        "GET",
+        `/api/library/artists?${new URLSearchParams({
+          q,
+          offset: String(offset),
+          limit: String(limit),
+        }).toString()}`
+      ),
+    artist: (id: number) => request<ArtistDetail>("GET", `/api/artists/${id}`),
+    artistTidal: (id: number) =>
+      request<ArtistTidal>("GET", `/api/artists/${id}/tidal`),
     importLibrary: () => request<Created>("POST", "/api/library/import"),
     resolveReview: (id: number, mbid: string) =>
       request<Created>("PATCH", `/api/library/review/${id}`, { mbid }),

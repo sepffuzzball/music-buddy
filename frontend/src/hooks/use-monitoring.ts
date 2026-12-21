@@ -22,6 +22,7 @@ import {
   type NotificationsListing,
   type SettingsPatch,
   type UserPatch,
+  useSession,
 } from "@/api"
 import {
   errorMessage,
@@ -29,6 +30,7 @@ import {
   useLibraryClient,
   useLibraryMutation,
 } from "@/hooks/use-library"
+import { avatarFor } from "@/lib/avatar"
 
 export const WANTED_PAGE_SIZE = 100
 
@@ -280,6 +282,19 @@ export function useHouseholdUsers(enabled: boolean) {
     queryFn: client.users,
     enabled,
   })
+}
+
+/**
+ * A household member's avatar URL: yours from the session, others' from the
+ * household list, which only admins can read (members get null for others).
+ */
+export function useUserAvatar(userId: number | null | undefined) {
+  const { data: session } = useSession()
+  const me = session?.user
+  const users = useHouseholdUsers(
+    me?.role === "admin" && userId != null && userId !== me.id
+  )
+  return avatarFor(userId, me, users.data)
 }
 
 export function useUpdateUser() {

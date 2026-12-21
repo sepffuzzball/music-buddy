@@ -1059,13 +1059,17 @@ def test_similar_cache_concurrent_cold_miss_upserts_without_poisoning(
 class _FakeTidalEnrichmentProvider:
     def __init__(self) -> None:
         self.resolve_calls: list[tuple[str, str | None]] = []
+        self.include_bio_args: list[bool] = []
 
     def resolve_artist(self, name: str, mbid: str | None) -> str | None:
         self.resolve_calls.append((name, mbid))
         return "tidal-1"
 
-    def artist_details(self, artist_tidal_id: str) -> dict[str, Any]:
+    def artist_details(
+        self, artist_tidal_id: str, *, include_bio: bool = False
+    ) -> dict[str, Any]:
         assert artist_tidal_id == "tidal-1"
+        self.include_bio_args.append(include_bio)
         return {
             "name": "Enriched Artist",
             "mbid": "mbid-enriched",
@@ -1114,6 +1118,7 @@ def test_enricher_combines_tidal_lastfm_and_musicbrainz_fallback() -> None:
     info = enricher.enrich("Seed Artist", "mbid-seed", None)
     assert info is not None
     assert tidal.resolve_calls == [("Seed Artist", "mbid-seed")]
+    assert tidal.include_bio_args == [False]
     assert info.name == "Enriched Artist"
     assert info.mbid == "mbid-enriched"
     assert info.tidal_id == "tidal-1"

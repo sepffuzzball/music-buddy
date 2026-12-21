@@ -185,6 +185,8 @@ test("monitor dialog sets policy and release types", async ({ page }) => {
   await seed(page)
   await page.goto("/library?tab=artists")
   const panel = page.getByRole("tabpanel", { name: "Artists" })
+  // Tame Impala is past the first page of artists: filter by name.
+  await page.getByRole("searchbox", { name: "Filter library" }).fill("tame")
   await panel
     .getByRole("button", { name: "Monitoring settings for Tame Impala" })
     .click()
@@ -456,6 +458,9 @@ for (const theme of ["light", "dark"] as const) {
     test("monitor dialog and notifications popover", async ({ page }, info) => {
       await seed(page, { theme })
       await page.goto("/library?tab=artists")
+      await page
+        .getByRole("searchbox", { name: "Filter library" })
+        .fill("tame impala")
       await page
         .getByRole("button", { name: "Monitoring settings for Tame Impala" })
         .click()

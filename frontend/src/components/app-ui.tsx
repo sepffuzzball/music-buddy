@@ -2,6 +2,7 @@ import * as React from "react"
 import { useNavigate } from "@tanstack/react-router"
 
 import { useCurrentUser } from "@/api"
+import type { Album } from "@/demo"
 import { AlbumDialog } from "@/components/album-dialog"
 import { navItems } from "@/components/nav"
 import { SearchDialog } from "@/components/search-dialog"
@@ -10,7 +11,11 @@ import { ShortcutsDialog } from "@/components/shortcuts-dialog"
 interface AppUI {
   openSearch: () => void
   openShortcuts: () => void
-  openAlbum: (albumId: string) => void
+  /**
+   * Opens the album dialog. Pass the album too when the caller already has
+   * it (e.g. the artist page), so albums outside the library snapshot open.
+   */
+  openAlbum: (albumId: string, album?: Album) => void
 }
 
 const AppUIContext = React.createContext<AppUI | null>(null)
@@ -29,7 +34,10 @@ export function AppUIProvider({ children }: { children: React.ReactNode }) {
   const user = useCurrentUser()
   const [searchOpen, setSearchOpen] = React.useState(false)
   const [shortcutsOpen, setShortcutsOpen] = React.useState(false)
-  const [albumId, setAlbumId] = React.useState<string | null>(null)
+  const [opened, setOpened] = React.useState<{
+    id: string
+    album?: Album
+  } | null>(null)
   // Bumped to close search at once, skipping its exit animation.
   const [searchKey, setSearchKey] = React.useState(0)
 
@@ -49,9 +57,9 @@ export function AppUIProvider({ children }: { children: React.ReactNode }) {
         handOff()
         setShortcutsOpen(true)
       },
-      openAlbum: (id) => {
+      openAlbum: (id, album) => {
         handOff()
-        setAlbumId(id)
+        setOpened({ id, album })
       },
     }
   }, [])
@@ -105,8 +113,9 @@ export function AppUIProvider({ children }: { children: React.ReactNode }) {
       />
       <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
       <AlbumDialog
-        albumId={albumId}
-        onOpenChange={(open) => !open && setAlbumId(null)}
+        albumId={opened?.id ?? null}
+        fallback={opened?.album}
+        onOpenChange={(open) => !open && setOpened(null)}
       />
     </AppUIContext>
   )

@@ -714,6 +714,7 @@ def test_demo_mode_is_isolated_and_never_touches_production_state(
             "name": "Demo",
             "role": "admin",
             "theme": "dark",
+            "avatar": None,
         }
         assert payload["csrf"]
         assert client.get("/api/version").json() == {"version": "9.9.9"}

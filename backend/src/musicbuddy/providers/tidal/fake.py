@@ -184,11 +184,26 @@ class FakeSourceProvider:
         rows = self._similars.get(str(artist_tidal_id), [])
         return copy.deepcopy(rows[: max(0, limit)])
 
-    def artist_details(self, artist_tidal_id: str) -> dict[str, Any] | None:
+    def artist_details(
+        self,
+        artist_tidal_id: str,
+        *,
+        top_tracks_limit: int = 5,
+        include_bio: bool = False,
+    ) -> dict[str, Any] | None:
         key = str(artist_tidal_id)
+        limit = max(0, top_tracks_limit)
         configured = self._artist_details.get(key)
         if configured is not None:
-            return copy.deepcopy(configured)
+            result = copy.deepcopy(configured)
+            raw_tracks = result.get("top_tracks")
+            if isinstance(raw_tracks, list):
+                result["top_tracks"] = raw_tracks[:limit]
+            if include_bio:
+                result.setdefault("bio", None)
+            else:
+                result["bio"] = None
+            return result
         for artist in self._artists:
             if str(artist.get("id")) == key:
                 return {
@@ -196,6 +211,7 @@ class FakeSourceProvider:
                     "mbid": artist.get("mbid"),
                     "tidal_id": key,
                     "image": None,
+                    "bio": None,
                     "top_tracks": [],
                     "tidal_url": f"https://tidal.com/browse/artist/{key}",
                 }

@@ -12,7 +12,7 @@ import { toast } from "sonner"
 import { useCurrentUser, useIsDemo, useLogout, useVersion } from "@/api"
 import { useAppUI } from "@/components/app-ui"
 import { navGroups, type NavItem } from "@/components/nav"
-import { Avatar, AvatarFallback } from "@/components/ui/avatar"
+import { UserAvatar } from "@/components/user-avatar"
 import { Badge } from "@/components/ui/badge"
 import {
   DropdownMenu,
@@ -42,7 +42,6 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
-import { initials } from "@/lib/format"
 
 function isActive(pathname: string, to: NavItem["to"]) {
   return to === "/" ? pathname === "/" : pathname.startsWith(to)
@@ -63,11 +62,13 @@ function UserMenu() {
           className="data-[state=open]:bg-sidebar-accent"
           aria-label={`Account menu for ${user.name}`}
         >
-          <Avatar className="size-8 rounded-md">
-            <AvatarFallback className="rounded-md bg-primary/15 text-xs font-semibold text-primary">
-              {initials(user.name)}
-            </AvatarFallback>
-          </Avatar>
+          <UserAvatar
+            name={user.name}
+            src={user.avatar}
+            className="size-8 rounded-md"
+            imageClassName="rounded-md"
+            fallbackClassName="rounded-md bg-primary/15 text-xs font-semibold text-primary"
+          />
           <span className="flex min-w-0 flex-1 flex-col text-left leading-tight">
             <span className="truncate text-sm font-medium text-sidebar-accent-foreground">
               {user.name}

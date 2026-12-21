@@ -1,0 +1,439 @@
+"""Paged artist listing, artist detail and TIDAL artist extras API routes."""
+
+from __future__ import annotations
+
+import time
+from collections import OrderedDict
+from collections.abc import Mapping
+from threading import Lock
+from typing import Any, cast
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.dialects.postgresql import distinct_on
+from sqlalchemy.orm import Session
+
+from musicbuddy.api import access, tidal
+from musicbuddy.api.library import AlbumOut, _contains, _search_term, album_out
+from musicbuddy.api.monitor import _release_cover
+from musicbuddy.core import settings_store
+from musicbuddy.core.artwork import album_cover_url
+from musicbuddy.core.config import Settings
+from musicbuddy.core.security import utcnow
+from musicbuddy.db.models import User
+from musicbuddy.db.music import Album, Artist, Link, Release, Track
+from musicbuddy.providers.tidal import DOWNLOAD_LINK_KEY
+
+router = APIRouter()
+
+MAX_ARTIST_LIMIT = 100
+MISSING_STATUSES = ("wanted", "queued", "downloading", "failed")
+TIDAL_CACHE_TTL_SECONDS = 60 * 60
+TIDAL_CACHE_MAX_ENTRIES = 256
+TIDAL_TOP_TRACKS_LIMIT = 10
+TIDAL_CACHE_CONTROL = "private, max-age=300"
+
+
+class ArtistSummary(BaseModel):
+    id: int
+    name: str
+    tidal_id: str | None
+    mbid: str | None
+    monitored: bool
+    policy: str
+    release_types: list[str]
+    albums: int
+    cover: str | None
+
+
+class ArtistListOut(BaseModel):
+    items: list[ArtistSummary]
+    total: int
+
+
+class UpcomingOut(BaseModel):
+    id: int
+    title: str
+    kind: str
+    release_date: str | None
+    status: str
+    tidal_id: str | None
+    cover: str | None
+
+
+class ArtistDetailOut(BaseModel):
+    artist: ArtistSummary
+    owned: list[AlbumOut]
+    missing: list[AlbumOut]
+    upcoming: list[UpcomingOut]
+
+
+class ArtistTidalTrackOut(BaseModel):
+    id: str
+    title: str
+    url: str
+    album: str | None
+    duration: int | None
+
+
+class ArtistTidalOut(BaseModel):
+    linked: bool
+    image: str | None
+    bio: str | None
+    top_tracks: list[ArtistTidalTrackOut]
+    tidal_url: str | None
+
+
+_CACHE_MISS = object()
+
+
+class _TidalArtistCache:
+    """Bounded, thread-safe in-process TTL cache for TIDAL extras."""
+
+    def __init__(self) -> None:
+        self._entries: OrderedDict[str, tuple[float, ArtistTidalOut]] = OrderedDict()
+        self._lock = Lock()
+        self._key_locks: dict[str, Lock] = {}
+
+    def key_lock(self, key: str) -> Lock:
+        with self._lock:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                lock = Lock()
+                self._key_locks[key] = lock
+            return lock
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def get(self, key: str) -> object:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return _CACHE_MISS
+            expires_at, value = entry
+            if now >= expires_at:
+                del self._entries[key]
+                return _CACHE_MISS
+            self._entries.move_to_end(key)
+            return value
+
+    def set(self, key: str, value: ArtistTidalOut) -> None:
+        expires_at = time.monotonic() + TIDAL_CACHE_TTL_SECONDS
+        with self._lock:
+            self._entries.pop(key, None)
+            self._entries[key] = (expires_at, value)
+            while len(self._entries) > TIDAL_CACHE_MAX_ENTRIES:
+                self._entries.popitem(last=False)
+
+
+def _tidal_cache(request: Request) -> _TidalArtistCache:
+    cache: _TidalArtistCache | None = getattr(
+        request.app.state, "artist_tidal_cache", None
+    )
+    if cache is None:
+        cache = _TidalArtistCache()
+        request.app.state.artist_tidal_cache = cache
+    return cache
+
+
+def clear_artist_tidal_cache(request: Request) -> None:
+    cache: _TidalArtistCache | None = getattr(
+        request.app.state, "artist_tidal_cache", None
+    )
+    if cache is not None:
+        cache.clear()
+
+
+def _string(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _duration(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float, str)):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed < 0:
+        return None
+    return parsed
+
+
+def _date_text(value: object) -> str | None:
+    if value is None:
+        return None
+    isoformat = getattr(value, "isoformat", None)
+    if callable(isoformat):
+        return str(isoformat())
+    return str(value)
+
+
+def _artist_summaries(db: Session, artists: list[Artist]) -> list[ArtistSummary]:
+    if not artists:
+        return []
+    artist_ids = [int(artist.id) for artist in artists]
+    count_rows = db.execute(
+        select(Album.artist_id, func.count(Album.id))
+        .where(Album.artist_id.in_(artist_ids), Album.status == "owned")
+        .group_by(Album.artist_id)
+    ).all()
+    counts = {int(artist_id): int(count) for artist_id, count in count_rows}
+
+    local_art_json = func.jsonb_extract_path(Album.extra, "local_art")
+    has_local_art = and_(
+        func.jsonb_typeof(local_art_json) == "object",
+        func.jsonb_extract_path_text(Album.extra, "local_art") != "{}",
+    )
+    has_remote_cover = and_(Album.cover.is_not(None), Album.cover != "")
+    cover_rows = db.scalars(
+        select(Album)
+        .where(
+            Album.artist_id.in_(artist_ids),
+            Album.status == "owned",
+            or_(has_local_art, has_remote_cover),
+        )
+        .order_by(
+            Album.artist_id,
+            Album.release_date.desc().nulls_last(),
+            Album.id.desc(),
+        )
+        .ext(distinct_on(Album.artist_id))
+    ).all()
+    covers = {
+        int(album.artist_id): album_cover_url(album) for album in cover_rows
+    }
+
+    return [
+        ArtistSummary(
+            id=int(artist.id),
+            name=artist.name,
+            tidal_id=artist.tidal_id,
+            mbid=artist.mbid,
+            monitored=bool(artist.monitored),
+            policy=artist.policy,
+            release_types=list(artist.release_types or []),
+            albums=counts.get(int(artist.id), 0),
+            cover=covers.get(int(artist.id)),
+        )
+        for artist in artists
+    ]
+
+
+def _album_rows(db: Session, *conditions: Any) -> list[Album]:
+    return list(
+        db.scalars(
+            select(Album)
+            .where(*conditions)
+            .order_by(Album.release_date.desc().nulls_last(), Album.id.desc())
+        ).all()
+    )
+
+
+def _album_outputs(
+    db: Session, artist_name: str, albums: list[Album]
+) -> list[AlbumOut]:
+    if not albums:
+        return []
+    album_ids = [int(album.id) for album in albums]
+    track_rows = db.execute(
+        select(Track.album_id, func.count(Track.id))
+        .where(Track.album_id.in_(album_ids))
+        .group_by(Track.album_id)
+    ).all()
+    track_counts = {
+        int(album_id): int(count) for album_id, count in track_rows
+    }
+    return [
+        album_out(album, artist_name, track_counts.get(int(album.id), 0))
+        for album in albums
+    ]
+
+
+@router.get("/api/library/artists", response_model=ArtistListOut)
+def list_artists(
+    q: str | None = None,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=MAX_ARTIST_LIMIT),
+    db: Session = Depends(access.database),
+    _current: User = Depends(access.user),
+) -> ArtistListOut:
+    term = _search_term(q)
+    conditions = []
+    if term is not None:
+        conditions.append(_contains(Artist.name, term))
+
+    total_raw = db.scalar(select(func.count(Artist.id)).where(*conditions))
+    total = int(total_raw or 0)
+    artists = list(
+        db.scalars(
+            select(Artist)
+            .where(*conditions)
+            .order_by(func.lower(Artist.name), Artist.id)
+            .offset(offset)
+            .limit(limit)
+        ).all()
+    )
+    return ArtistListOut(items=_artist_summaries(db, artists), total=total)
+
+
+@router.get("/api/artists/{artist_id}", response_model=ArtistDetailOut)
+def get_artist(
+    artist_id: int,
+    request: Request,
+    db: Session = Depends(access.database),
+    _current: User = Depends(access.user),
+) -> ArtistDetailOut:
+    artist = db.get(Artist, artist_id)
+    if artist is None:
+        raise HTTPException(status_code=404, detail="Artist not found")
+
+    summary = _artist_summaries(db, [artist])[0]
+    owned_albums = _album_rows(
+        db, Album.artist_id == artist_id, Album.status == "owned"
+    )
+    missing_albums = _album_rows(
+        db, Album.artist_id == artist_id, Album.status.in_(MISSING_STATUSES)
+    )
+
+    app_settings = settings_store.load(
+        db, getattr(request.app.state.settings, "app_key", None)
+    )
+
+    today = utcnow().astimezone(ZoneInfo(app_settings.timezone)).date()
+    releases = db.scalars(
+        select(Release)
+        .where(
+            Release.artist_id == artist_id,
+            or_(
+                and_(
+                    Release.release_date.is_not(None),
+                    Release.release_date >= today,
+                ),
+                and_(
+                    Release.release_date.is_(None),
+                    Release.status == "announced",
+                ),
+            ),
+        )
+        .order_by(Release.release_date.asc().nulls_last(), Release.id.asc())
+    ).all()
+
+    return ArtistDetailOut(
+        artist=summary,
+        owned=_album_outputs(db, artist.name, owned_albums),
+        missing=_album_outputs(db, artist.name, missing_albums),
+        upcoming=[
+            UpcomingOut(
+                id=int(release.id),
+                title=release.title,
+                kind=release.kind,
+                release_date=_date_text(release.release_date),
+                status=release.status,
+                tidal_id=release.tidal_id,
+                cover=_release_cover(release, None),
+            )
+            for release in releases
+        ],
+    )
+
+
+def _tidal_artist_out(details: Mapping[str, Any] | None) -> ArtistTidalOut:
+    image = _string(details.get("image")) if details is not None else None
+    bio = _string(details.get("bio")) if details is not None else None
+    tidal_url = _string(details.get("tidal_url")) if details is not None else None
+    top_tracks: list[ArtistTidalTrackOut] = []
+    raw_tracks = details.get("top_tracks") if details is not None else None
+    if isinstance(raw_tracks, list):
+        for item in raw_tracks:
+            if not isinstance(item, Mapping):
+                continue
+            track_id = _string(item.get("id"))
+            title = _string(item.get("title") or item.get("name"))
+            if not track_id or not title:
+                continue
+            url = _string(item.get("url")) or (
+                f"https://tidal.com/browse/track/{track_id}"
+            )
+            raw_album = item.get("album")
+            if isinstance(raw_album, Mapping):
+                album = _string(raw_album.get("title") or raw_album.get("name"))
+            else:
+                album = _string(raw_album)
+            top_tracks.append(
+                ArtistTidalTrackOut(
+                    id=track_id,
+                    title=title,
+                    url=url,
+                    album=album,
+                    duration=_duration(item.get("duration")),
+                )
+            )
+    return ArtistTidalOut(
+        linked=True,
+        image=image,
+        bio=bio,
+        top_tracks=top_tracks,
+        tidal_url=tidal_url,
+    )
+
+
+@router.get("/api/artists/{artist_id}/tidal", response_model=ArtistTidalOut)
+def get_artist_tidal(
+    artist_id: int,
+    request: Request,
+    response: Response,
+    db: Session = Depends(access.database),
+    _current: User = Depends(access.user),
+) -> ArtistTidalOut:
+    artist = db.get(Artist, artist_id)
+    if artist is None:
+        raise HTTPException(status_code=404, detail="Artist not found")
+    response.headers["Cache-Control"] = TIDAL_CACHE_CONTROL
+
+    key = _string(artist.tidal_id)
+    if key is None:
+        return ArtistTidalOut(
+            linked=False,
+            image=None,
+            bio=None,
+            top_tracks=[],
+            tidal_url=None,
+        )
+
+    link = db.scalar(select(Link.id).where(Link.key == DOWNLOAD_LINK_KEY))
+    if link is None:
+        raise HTTPException(
+            status_code=400, detail="TIDAL download account is not linked"
+        )
+
+    cache = _tidal_cache(request)
+    with cache.key_lock(key):
+        cached = cache.get(key)
+        if cached is not _CACHE_MISS:
+            return cast(ArtistTidalOut, cached)
+
+        settings: Settings = request.app.state.settings
+        provider = tidal._source_provider(request, db, settings)
+        details = tidal._provider_operation(
+            lambda: provider.artist_details(
+                key,
+                top_tracks_limit=TIDAL_TOP_TRACKS_LIMIT,
+                include_bio=True,
+            )
+        )
+        if details is not None and not isinstance(details, Mapping):
+            raise HTTPException(status_code=502, detail="TIDAL is unavailable")
+        result = _tidal_artist_out(details if isinstance(details, Mapping) else None)
+        cache.set(key, result)
+        return result

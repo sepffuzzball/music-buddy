@@ -144,6 +144,7 @@ def test_respx_full_plex_login_flow_encrypts_token(
                 "name": "Alice",
                 "role": "admin",
                 "theme": "system",
+                "avatar": None,
             }
 
         assert create_route.called and get_route.called and user_route.called

@@ -2,13 +2,13 @@ import { Check, Download, MicVocal, ShieldCheck, X } from "lucide-react"
 
 import type { Approval } from "@/api"
 import { EmptyState } from "@/components/empty-state"
-import { Avatar, AvatarFallback } from "@/components/ui/avatar"
+import { HouseholdAvatar } from "@/components/user-avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Spinner } from "@/components/ui/spinner"
 import { useApprovals, useDecideApproval } from "@/hooks/use-monitoring"
-import { initials, timeAgo } from "@/lib/format"
+import { timeAgo } from "@/lib/format"
 import { humanize } from "@/lib/monitoring"
 
 function ApprovalRow({ item }: { item: Approval }) {
@@ -27,11 +27,11 @@ function ApprovalRow({ item }: { item: Approval }) {
           <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
             <Badge variant="secondary">{what}</Badge>
             <span className="inline-flex items-center gap-1.5">
-              <Avatar className="size-4">
-                <AvatarFallback className="bg-muted text-[0.5rem] font-semibold">
-                  {initials(item.user.name)}
-                </AvatarFallback>
-              </Avatar>
+              <HouseholdAvatar
+                user={item.user}
+                className="size-4"
+                fallbackClassName="bg-muted text-[0.5rem] font-semibold"
+              />
               {item.user.name}
             </span>
             <span>· {timeAgo(new Date(item.created_at))}</span>

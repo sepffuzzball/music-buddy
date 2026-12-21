@@ -56,22 +56,31 @@ class FakePlexHistoryProvider:
         name: str,
         *,
         username: str = "",
+        thumb: str | None = None,
     ) -> None:
         self.users.append(
             {
                 "plex_account_id": int(plex_account_id),
                 "name": name,
                 "username": username,
+                "thumb": thumb,
             }
         )
 
-    def set_owner(self, plex_account_id: int | None, name: str = "") -> None:
+    def set_owner(
+        self,
+        plex_account_id: int | None,
+        name: str = "",
+        *,
+        thumb: str | None = None,
+    ) -> None:
         if plex_account_id is None:
             self.owner_info = None
             return
         self.owner_info = {
             "plex_account_id": int(plex_account_id),
             "name": name or str(plex_account_id),
+            "thumb": thumb,
         }
 
     def history(self, since: datetime | None) -> list[dict[str, Any]]:

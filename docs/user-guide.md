@@ -48,8 +48,8 @@ sign-in by a configured Plex admin disables it; Plex account sync does not. In
 demo mode the note reads "Demo: use admin and any password."
 
 To sign out, open `Profile` from the sidebar and choose `Sign out`. Profile
-also shows your name, role badge (`Admin` or `Member`), `User #<id>` and the
-`Theme` picker.
+also shows your Plex picture (or initials), your name, role badge (`Admin` or
+`Member`), `User #<id>` and the `Theme` picker.
 
 ## Roles and permissions
 
@@ -90,7 +90,13 @@ their discovery weight fades as they stop playing.
 
 Household sharing: the library is shared. Now Playing and recent plays,
 including names, tracks and times, are visible to everyone in the household;
-`Settings` > `Listening` says so.
+`Settings` > `Listening` says so. Plex profile pictures are stored from each
+person's Plex account and served by MusicBuddy itself, so your browser never
+loads them from plex.tv. Any signed-in household member can view enabled
+users' pictures, the same visibility as names; disabled users' pictures are
+not served. Other people's pictures appear where the UI shows them (admins see
+them on `Users`, now playing and approvals); members see initials for others.
+A picture that fails or redirects away from plex.tv falls back to initials.
 
 ## Getting around
 
@@ -99,6 +105,9 @@ The sidebar groups pages into:
 - **Listen**: `Home`, `Discover`, `Stats`.
 - **Collection**: `Library`, `Calendar`, `Downloads`.
 - **System**: `Jobs`, `Users` (admin only), `Settings`.
+
+The browser tab icon matches the app logo and follows the browser's light or
+dark setting.
 
 The header has a notification bell with unread count, `Mark all read`, and the
 empty message `You're all caught up` ("Downloads, new releases and failures
@@ -129,9 +138,11 @@ Each section links to its full page (`Library`, `Downloads`, `Calendar`).
 
 `Library` is everything in the shared Plex music library, plus wanted releases
 and the review queue. The header shows `Import library` to admins and
-`Search TIDAL` to everyone. Tabs are `Albums`, `Artists`, `Wanted` and
-`Review` (with a count badge when there is something to review). Use the
-`Filter library` box to narrow by title or artist.
+`Search TIDAL` to everyone. `Library` opens on the `Artists` tab; the tabs are
+`Artists`, `Albums`, `Wanted` and `Review` (with a count badge when there is
+something to review). Use the `Filter library` box to narrow artists, albums or
+wanted releases by title or artist; on `Artists` it searches the whole library
+on the server, not just the rows already loaded.
 
 - **Albums**: releases in Plex. Empty state: `Your library is empty`; with a
   filter that matches nothing: `No matching albums`.
@@ -141,11 +152,16 @@ Album covers come from artwork already in your library: a cover file such as
 album folder, or the picture embedded in the audio files. MusicBuddy serves
 these itself and never modifies library artwork on import; remote artwork is
 fetched only for albums with no local artwork at all.
-- **Artists**: artists grouped from the library or added from TIDAL. The note
-  below says "Monitoring an artist adds their missing releases to `Wanted`."
-  Each artist shows `Monitor` or `Monitored` (or a badge), and opening the
-  monitor dialog lets you change the policy and release types. Empty state:
-  `No artists yet`.
+- **Artists**: artists grouped from the library or added from TIDAL. The list
+  loads 50 artists at a time as you scroll, with a `Show more` button and a
+  count such as `Showing 50 of 64 artists`. If a page fails, use `Retry`. Each
+  row shows the artist's cover (or initials), owned album count, and `Monitor`
+  or `Monitored` (or a badge); opening an artist opens the artist page, and the
+  monitor dialog lets you change the policy and release types. The note below
+  says "Monitoring an artist adds their missing releases to `Wanted`." Empty
+  state: `No artists yet` ("Artists are grouped from your library after the
+  first import, or added from TIDAL."). A filter with no match shows `No
+  matching artists` ("Try another name, or search TIDAL for them.").
 - **Wanted**: releases from monitored artists that are not in the library
   yet. Columns are `Release`, `Type`, `Year` and `Status`. Statuses include
   `Missing`, `Queued` and `Downloading`; a missing release that TIDAL has can
@@ -154,6 +170,38 @@ fetched only for albums with no local artwork at all.
   no match shows `No matching releases`.
 - **Review**: low-confidence import matches (all members), plus tag
   differences and duplicates for admins.
+
+### Artist page
+
+Open an artist from `Library` > `Artists`, or a library artist in global
+search (Ctrl/Cmd+K). The page lives at `/library/artists/<id>` and has an `All
+artists` link back. Its header shows the artist's name with a summary (for
+example `2 albums in your library · 1 missing`), the monitor control and, when
+TIDAL is available, `Open in TIDAL`.
+
+- **About**: badges for `Monitored` or `Not monitored`, policy and release
+  types, plus the TIDAL photo and bio (`Read more` and `Show less` for a long
+  bio).
+- **Popular on TIDAL**: up to 10 tracks; each opens TIDAL in a new tab.
+- **Upcoming releases**: announced or upcoming releases counted from today in
+  the server's configured time zone, with the date and status.
+- **Missing from library**: wanted, queued, downloading or failed releases
+  with their status (failed shows `Download failed`) and a `Download` button
+  when TIDAL has them.
+- **In your library**: owned albums; choosing one opens the album dialog.
+- **Discography on TIDAL**: every release TIDAL lists with its library status.
+  It loads lazily as it nears the viewport or choose `Show discography`, and
+  can be filtered by release type.
+
+An artist without a TIDAL link says "`<name>` isn't matched to a TIDAL artist
+yet, so there's no photo, popular tracks or discography here." and offers
+`Find on TIDAL`, which opens `Search TIDAL` with the name filled in. Without
+the shared TIDAL download account, the TIDAL sections are hidden; admins see a
+hint to link it in `Settings`, while members see no hint. If TIDAL fails or is
+rate limited, `Couldn't load TIDAL details` or `Couldn't load the discography`
+appears with `Try again` while the library sections still show. An unknown
+artist shows `Artist not found` ("This artist isn't in the library") with
+`Browse artists`.
 
 ### Import matches
 
@@ -223,10 +271,12 @@ name matches exactly one library artist with no TIDAL ID links to that artist
 instead of creating a duplicate. On an album choose `Download`; status badges
 show `Queued`, `Downloading` or `In library`.
 
-Press Ctrl/Cmd+K to open global search. It also lists `TIDAL artists` that
-aren't monitored yet, each marked `Add` or `In library`; choosing one opens the
-same `Add <name>` dialog. This needs the shared TIDAL download account. Without
-it, admins see the hint `Link the TIDAL download account in Settings to add new
+Press Ctrl/Cmd+K to open global search. Its `Artists` group searches library
+artists on the server (including artists past the first loaded page); choosing
+one opens that artist's page. It also lists `TIDAL artists` that aren't
+monitored yet, each marked `Add` or `In library`; choosing one opens the same
+`Add <name>` dialog. This needs the shared TIDAL download account. Without it,
+admins see the hint `Link the TIDAL download account in Settings to add new
 artists` and members see no TIDAL section. Searching TIDAL from global search
 shows `Searching TIDAL...` or `No new artists on TIDAL match "<query>".`
 
@@ -778,8 +828,9 @@ account sync adds a listening profile for everyone on your Plex server, even if
 they never sign in here. Profiles are listening only until you grant login,
 which gives member access. Numbers next to names are plex.tv account IDs."
 
-Each row shows the member's name, `Admin` or `Member` badge, `Theme: <name>`
-(not on listening-only profiles), and for members:
+Each row shows the member's Plex picture (or initials), their name, `Admin` or
+`Member` badge, `Theme: <name>` (not on listening-only profiles), and for
+members:
 
 - `Needs approval` switch.
 - `Artists per week` and `Downloads per week` (GB), with placeholder `No

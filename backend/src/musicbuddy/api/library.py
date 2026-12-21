@@ -198,6 +198,22 @@ def _album_quality(album: Album) -> str:
     return "unknown"
 
 
+def album_out(album: Album, artist_name: str, track_count: int) -> AlbumOut:
+    return AlbumOut(
+        id=album.id,
+        title=album.title,
+        artist=artist_name,
+        artist_id=album.artist_id,
+        tidal_id=_id_text(album.tidal_id),
+        cover=album_cover_url(album),
+        date=_date_text(album.release_date),
+        kind=album.kind,
+        status=album.status,
+        tracks=track_count,
+        quality=_album_quality(album),
+    )
+
+
 def _payload_tidal_id(payload: object) -> str | None:
     if not isinstance(payload, dict):
         return None
@@ -288,19 +304,7 @@ def get_library(
         track_counts = {int(album_id): int(count) for album_id, count in count_rows}
 
     album_items = [
-        AlbumOut(
-            id=album.id,
-            title=album.title,
-            artist=artist_name,
-            artist_id=album.artist_id,
-            tidal_id=_id_text(album.tidal_id),
-            cover=album_cover_url(album),
-            date=_date_text(album.release_date),
-            kind=album.kind,
-            status=album.status,
-            tracks=track_counts.get(album.id, 0),
-            quality=_album_quality(album),
-        )
+        album_out(album, artist_name, track_counts.get(album.id, 0))
         for album, artist_name in album_rows
     ]
 

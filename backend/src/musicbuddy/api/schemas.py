@@ -26,6 +26,7 @@ class UserOut(BaseModel):
     name: str
     role: Role
     theme: Theme
+    avatar: str | None = None
 
 
 class SessionOut(BaseModel):

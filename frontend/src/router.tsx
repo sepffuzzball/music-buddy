@@ -31,6 +31,7 @@ import {
 } from "@/pages/downloads"
 import { HomePage } from "@/pages/home"
 import { JobsPage } from "@/pages/jobs"
+import { ArtistPage } from "@/pages/artist"
 import { LibraryPage, libraryTabs, type LibraryTab } from "@/pages/library"
 import { LoginPage } from "@/pages/login"
 import { ProfilePage } from "@/pages/profile"
@@ -160,6 +161,11 @@ const routeTree = rootRoute.addChildren([
     validateSearch: (s: Record<string, unknown>): { tab?: LibraryTab } => ({
       tab: pick(libraryTabs, s.tab),
     }),
+  }),
+  createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/library/artists/$artistId",
+    component: ArtistPage,
   }),
   createRoute({
     getParentRoute: () => rootRoute,

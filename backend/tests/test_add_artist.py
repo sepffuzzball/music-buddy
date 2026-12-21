@@ -729,7 +729,14 @@ def test_add_artist_errors_map_unlinked_unknown_blocked_and_provider_failure(
 
     app.state.tidal_source_factory = None
     class BlockedProvider(FakeSourceProvider):
-        def artist_details(self, artist_tidal_id: str) -> dict[str, Any] | None:
+        def artist_details(
+            self,
+            artist_tidal_id: str,
+            *,
+            top_tracks_limit: int = 5,
+            include_bio: bool = False,
+        ) -> dict[str, Any] | None:
+            assert include_bio is False
             raise ProviderBlocked("tidal", utcnow() + timedelta(minutes=5))
 
     app.state.tidal_source_provider = BlockedProvider()
@@ -742,7 +749,14 @@ def test_add_artist_errors_map_unlinked_unknown_blocked_and_provider_failure(
     assert "paused until" in blocked.json()["detail"]
 
     class BrokenProvider(FakeSourceProvider):
-        def artist_details(self, artist_tidal_id: str) -> dict[str, Any] | None:
+        def artist_details(
+            self,
+            artist_tidal_id: str,
+            *,
+            top_tracks_limit: int = 5,
+            include_bio: bool = False,
+        ) -> dict[str, Any] | None:
+            assert include_bio is False
             raise TidalProviderError("boom")
 
     app.state.tidal_source_provider = BrokenProvider()

@@ -194,3 +194,54 @@ test("without the download account, members see no TIDAL section", async ({
   await expect(search.getByText("No results found.")).toBeVisible()
   await expect(page.getByText(/download account/)).toHaveCount(0)
 })
+
+test("a library artist opens their artist page", async ({ page }) => {
+  await seed(page)
+  await page.goto("/")
+  await expect(page.getByRole("heading", { level: 1 })).toBeVisible()
+  const search = await openSearch(page, "radiohead")
+  await search
+    .getByRole("group", { name: "Artists" })
+    .getByRole("option", { name: /Radiohead/ })
+    .click()
+  await expect(page).toHaveURL(/\/library\/artists\/\d+$/)
+  await expect(
+    page.getByRole("heading", { level: 1, name: "Radiohead", exact: true })
+  ).toBeVisible()
+})
+
+test("finds library artists past the first library page", async ({ page }) => {
+  await seed(page)
+  await page.goto("/")
+  await expect(page.getByRole("heading", { level: 1 })).toBeVisible()
+  // 120 artists that sort first push Zephyr Lane off the first library page.
+  await page.evaluate(() => {
+    const key = "musicbuddy.demo-library"
+    const state = JSON.parse(sessionStorage.getItem(key)!) as {
+      nextId: number
+      artists: Record<string, unknown>[]
+    }
+    for (let i = 0; i < 120; i++) {
+      state.artists.push({
+        id: state.nextId++,
+        name: `Aardvark Tape ${String(i).padStart(3, "0")}`,
+        tidal_id: null,
+        monitored: false,
+        policy: "all",
+        release_types: ["album"],
+      })
+    }
+    sessionStorage.setItem(key, JSON.stringify(state))
+  })
+  await page.reload()
+  await expect(page.getByRole("heading", { level: 1 })).toBeVisible()
+  const search = await openSearch(page, "zephyr")
+  await search
+    .getByRole("group", { name: "Artists" })
+    .getByRole("option", { name: /Zephyr Lane/ })
+    .click()
+  await expect(page).toHaveURL(/\/library\/artists\/\d+$/)
+  await expect(
+    page.getByRole("heading", { level: 1, name: "Zephyr Lane", exact: true })
+  ).toBeVisible()
+})

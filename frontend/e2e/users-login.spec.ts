@@ -169,3 +169,76 @@ for (const theme of ["light", "dark"] as const) {
     await page.screenshot({ path: info.outputPath(`revoke-${theme}.png`) })
   })
 }
+
+const avatarImage = (scope: ReturnType<Page["locator"]>) =>
+  scope.locator('[data-slot="avatar-image"]')
+
+for (const theme of ["light", "dark"] as const) {
+  test(`${theme}: Plex avatars show, with initials for everyone else`, async ({
+    page,
+  }, info) => {
+    await seed(page, theme)
+    await page.goto("/users")
+    const jordan = row(page, "Jordan Lee")
+    const image = avatarImage(jordan)
+    await expect(image).toBeVisible()
+    // Decorative next to the name.
+    await expect(image).toHaveAttribute("alt", "")
+    await expect(image).toHaveAttribute("src", /^data:image\/svg\+xml,/)
+    await expect(avatarImage(row(page, "Sam Ortiz"))).toHaveCount(0)
+    await expect(
+      row(page, "Sam Ortiz").getByText("SO", { exact: true })
+    ).toBeVisible()
+    await page.screenshot({ path: info.outputPath("users-avatars.png") })
+  })
+}
+
+test("a picture that fails to load falls back to initials", async ({
+  page,
+}) => {
+  await seed(page)
+  // Every inline demo picture fails to decode.
+  await page.addInitScript(() => {
+    const desc = Object.getOwnPropertyDescriptor(
+      HTMLImageElement.prototype,
+      "src"
+    )!
+    Object.defineProperty(HTMLImageElement.prototype, "src", {
+      ...desc,
+      set(value: string) {
+        desc.set!.call(
+          this,
+          value.startsWith("data:image/svg+xml")
+            ? "data:image/png;base64,AAAA"
+            : value
+        )
+      },
+    })
+  })
+  await page.goto("/users")
+  const jordan = row(page, "Jordan Lee")
+  await expect(jordan.getByText("JL", { exact: true })).toBeVisible()
+  await expect(avatarImage(jordan)).toHaveCount(0)
+})
+
+test("your own avatar shows in the account menu and profile", async ({
+  page,
+  isMobile,
+}) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("musicbuddy.theme", "dark")
+    localStorage.setItem("musicbuddy.fake-scenario", "demo")
+    sessionStorage.setItem(
+      "musicbuddy.fake-state",
+      JSON.stringify({ userId: 2, themes: { 2: "dark" } })
+    )
+  })
+  await page.goto("/profile")
+  const card = page.locator("main, [data-slot=sidebar-inset]").first()
+  await expect(avatarImage(card).first()).toBeVisible()
+  if (!isMobile) {
+    await expect(
+      avatarImage(page.getByRole("button", { name: /Account menu for Jordan/ }))
+    ).toBeVisible()
+  }
+})

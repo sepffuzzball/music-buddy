@@ -71,6 +71,10 @@ _QUALITY_RANK = {
     "HI_RES_LOSSLESS": 2,
 }
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_WIMP_LINK_RE = re.compile(
+    r"\[wimpLink\b[^\]]*\](.*?)\[/wimpLink\]", re.IGNORECASE | re.DOTALL
+)
+_WIMP_TAG_RE = re.compile(r"\[/?wimpLink\b[^\]]*\]", re.IGNORECASE)
 
 
 class TidalProviderError(RuntimeError):
@@ -120,7 +124,13 @@ class SourceProvider(Protocol):
         self, artist_tidal_id: str, limit: int = 50
     ) -> list[dict[str, Any]]: ...
 
-    def artist_details(self, artist_tidal_id: str) -> dict[str, Any] | None: ...
+    def artist_details(
+        self,
+        artist_tidal_id: str,
+        *,
+        top_tracks_limit: int = 5,
+        include_bio: bool = False,
+    ) -> dict[str, Any] | None: ...
 
     def top_album(
         self,
@@ -572,6 +582,15 @@ def _text(value: Any) -> str:
     if value is None:
         return ""
     return str(value)
+
+
+def _plain_bio(value: Any) -> str | None:
+    text = _text(value)
+    if not text.strip():
+        return None
+    cleaned = _WIMP_LINK_RE.sub(lambda match: match.group(1), text)
+    cleaned = _WIMP_TAG_RE.sub("", cleaned).strip()
+    return cleaned or None
 
 
 def _date_string(value: Any) -> str | None:
@@ -1460,8 +1479,14 @@ class TidalSourceProvider:
             )
         return results
 
-    def artist_details(self, artist_tidal_id: str) -> dict[str, Any] | None:
-        """Return TIDAL image, top tracks and web URL for an artist (DIS-06)."""
+    def artist_details(
+        self,
+        artist_tidal_id: str,
+        *,
+        top_tracks_limit: int = 5,
+        include_bio: bool = False,
+    ) -> dict[str, Any] | None:
+        """Return TIDAL image, bio, top tracks and web URL for an artist (DIS-06)."""
         identifier = _text(artist_tidal_id).strip()
         if not identifier:
             return None
@@ -1483,35 +1508,80 @@ class TidalSourceProvider:
                 image = _text(raw_image).strip() or None
             except (ValueError, ObjectNotFound):
                 image = None
+            bio: str | None = None
+            if include_bio:
+                try:
+                    raw_bio = self._call(
+                        lambda: artist.get_bio(),
+                        reraise_not_found=True,
+                    )
+                except limiter.ProviderBlocked:
+                    raise
+                except Exception:
+                    raw_bio = None
+                bio = _plain_bio(raw_bio)
             top_tracks: list[dict[str, Any]] = []
-            try:
-                def top_tracks_operation() -> Any:
-                    try:
-                        return artist.get_top_tracks(limit=5)
-                    except TypeError:
-                        return artist.get_top_tracks()
+            limit = max(0, top_tracks_limit)
+            if limit > 0:
+                try:
+                    def top_tracks_operation() -> Any:
+                        try:
+                            return artist.get_top_tracks(limit=limit)
+                        except TypeError:
+                            return artist.get_top_tracks()
 
-                raw_tracks = self._call(
-                    top_tracks_operation,
-                    reraise_not_found=True,
-                )
-            except ObjectNotFound:
-                raw_tracks = []
-            for track in list(raw_tracks or []):
-                track_id = _text(_mget(track, "id", "")).strip()
-                title = _text(
-                    _mget(track, "name", None) or _mget(track, "title", None)
-                ).strip()
-                if not track_id or not title:
-                    continue
-                top_tracks.append(
-                    {
+                    raw_tracks = self._call(
+                        top_tracks_operation,
+                        reraise_not_found=True,
+                    )
+                except ObjectNotFound:
+                    raw_tracks = []
+                for track in list(raw_tracks or [])[:limit]:
+                    track_id = _text(_mget(track, "id", "")).strip()
+                    title = _text(
+                        _mget(track, "name", None) or _mget(track, "title", None)
+                    ).strip()
+                    if not track_id or not title:
+                        continue
+                    entry: dict[str, Any] = {
                         "id": track_id,
                         "name": title,
                         "title": title,
                         "url": f"https://tidal.com/browse/track/{track_id}",
                     }
-                )
+                    album_title: str | None = None
+                    raw_album = _mget(track, "album", None)
+                    if isinstance(raw_album, str):
+                        album_title = raw_album.strip() or None
+                    elif isinstance(raw_album, Mapping):
+                        album_title = (
+                            _text(
+                                raw_album.get("name")
+                                or raw_album.get("title")
+                            ).strip()
+                            or None
+                        )
+                    elif raw_album is not None:
+                        album_title = (
+                            _text(
+                                _mget(raw_album, "name", None)
+                                or _mget(raw_album, "title", None)
+                            ).strip()
+                            or None
+                        )
+                    if album_title:
+                        entry["album"] = album_title
+                    raw_duration = _mget(track, "duration", None)
+                    if raw_duration is not None and not isinstance(
+                        raw_duration, bool
+                    ):
+                        try:
+                            duration = int(raw_duration)
+                        except (TypeError, ValueError):
+                            duration = None
+                        if duration is not None and duration >= 0:
+                            entry["duration"] = duration
+                    top_tracks.append(entry)
             name, tidal_id = _artist_pair(artist)
             raw_mbid = _mget(artist, "mbid", None) or _mget(artist, "artist_mbid", None)
             return {
@@ -1519,6 +1589,7 @@ class TidalSourceProvider:
                 "mbid": _text(raw_mbid).strip() or None,
                 "tidal_id": tidal_id.strip() or identifier,
                 "image": image,
+                "bio": bio,
                 "top_tracks": top_tracks,
                 "tidal_url": f"https://tidal.com/browse/artist/{identifier}",
             }

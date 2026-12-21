@@ -17,6 +17,8 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from musicbuddy.api import (
     accounts,
     admin,
+    artists,
+    avatars,
     discover,
     ingest,
     library,
@@ -27,6 +29,7 @@ from musicbuddy.api import (
     tidal,
 )
 from musicbuddy.api.auth import DemoState, router
+from musicbuddy.api.avatars import AvatarFetcher
 from musicbuddy.core.config import Settings, load_settings
 from musicbuddy.core.metrics import MetricsCache, render_metrics
 from musicbuddy.db.session import (
@@ -125,6 +128,7 @@ def create_app(
     app.state.demo_state = demo_state
     app.state.plex_provider = provider
     app.state.plex_image_provider = image_provider
+    app.state.avatar_fetcher = AvatarFetcher()
     app.state.started_at = started_at
     app.state.static_root = _static_root(settings)
 
@@ -140,9 +144,11 @@ def create_app(
         return await call_next(request)
 
     app.include_router(router)
+    app.include_router(avatars.router)
     app.include_router(monitor.router)
     app.include_router(admin.router)
     app.include_router(library.router)
+    app.include_router(artists.router)
     app.include_router(tidal.router)
     app.include_router(ingest.router)
     app.include_router(accounts.router)

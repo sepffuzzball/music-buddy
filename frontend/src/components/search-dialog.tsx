@@ -40,6 +40,7 @@ import {
 import { Spinner } from "@/components/ui/spinner"
 import { useLibraryContent } from "@/hooks/use-content"
 import {
+  useArtistSearch,
   useCatalogSearch,
   useDebounced,
   useLibrarySnapshot,
@@ -118,6 +119,24 @@ export function SearchDialog({
   // the add dialog, so an early Escape reaches that dialog (see AppUI).
   const [dialogKey, setDialogKey] = React.useState(0)
   const tidal = useTidalArtists(open, input)
+  // Library artists: the server's name search once the query settles (it
+  // reaches past the first library page), the snapshot until then.
+  const artistQ = useDebounced(input.trim(), 300)
+  const artistSearch = useArtistSearch(open ? artistQ : "")
+  const libraryArtists =
+    open && artistQ.length >= 2 && artistSearch.data
+      ? artistSearch.data.items.map((a) => ({
+          key: `found-${a.id}`,
+          id: a.id as number | undefined,
+          name: a.name,
+          albums: a.albums,
+        }))
+      : artists.map((a) => ({
+          key: a.id,
+          id: a.libraryId,
+          name: a.name,
+          albums: a.albums,
+        }))
   const isAdmin = user.role === "admin"
   // Hidden for members when TIDAL isn't linked; a one-line hint for admins.
   const showTidal =
@@ -174,18 +193,23 @@ export function SearchDialog({
                   ))}
                 </CommandGroup>
               )}
-              {artists.length > 0 && (
+              {libraryArtists.length > 0 && (
                 <CommandGroup heading="Artists">
-                  {artists.map((artist) => (
+                  {libraryArtists.map((artist) => (
                     <CommandItem
-                      key={artist.id}
+                      key={artist.key}
                       value={`artist ${artist.name}`}
                       onSelect={() =>
                         run(() =>
-                          navigate({
-                            to: "/library",
-                            search: { tab: "artists" },
-                          })
+                          artist.id === undefined
+                            ? navigate({
+                                to: "/library",
+                                search: { tab: "artists" },
+                              })
+                            : navigate({
+                                to: "/library/artists/$artistId",
+                                params: { artistId: String(artist.id) },
+                              })
                         )
                       }
                     >

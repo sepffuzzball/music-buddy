@@ -187,11 +187,15 @@ def test_system_accounts_and_users_include_home_and_shared_with_server_access() 
         {"id": 2, "name": "Alice"},
     ]
     assert provider.home_users() == [
-        {"plex_account_id": 10, "name": "Owner", "username": "owner"},
-        {"plex_account_id": 20, "name": "Alice", "username": "alice"},
-        {"plex_account_id": 30, "name": "Friend", "username": "friend"},
+        {"plex_account_id": 10, "name": "Owner", "username": "owner", "thumb": None},
+        {"plex_account_id": 20, "name": "Alice", "username": "alice", "thumb": None},
+        {"plex_account_id": 30, "name": "Friend", "username": "friend", "thumb": None},
     ]
-    assert provider.owner() == {"plex_account_id": 10, "name": "Owner"}
+    assert provider.owner() == {
+        "plex_account_id": 10,
+        "name": "Owner",
+        "thumb": None,
+    }
 
 
 def test_owner_is_unmapped_when_server_resource_is_not_owned() -> None:
@@ -225,7 +229,11 @@ def test_owner_matches_resource_by_client_identifier() -> None:
             return SimpleNamespace(id=10, title="Owner", resources=resources)
 
     provider = _provider(FakeServer())
-    assert provider.owner() == {"plex_account_id": 10, "name": "Owner"}
+    assert provider.owner() == {
+        "plex_account_id": 10,
+        "name": "Owner",
+        "thumb": None,
+    }
 
 
 def test_history_provider_for_requires_configuration(settings_factory: Any) -> None:
@@ -257,6 +265,10 @@ def test_fake_history_filters_since_and_sorts() -> None:
     assert fake.history_calls == [EARLIER - timedelta(minutes=30)]
     assert fake.system_accounts() == [{"id": 1, "name": "Owner"}]
     assert fake.home_users() == [
-        {"plex_account_id": 10, "name": "Owner", "username": "owner"}
+        {"plex_account_id": 10, "name": "Owner", "username": "owner", "thumb": None}
     ]
-    assert fake.owner() == {"plex_account_id": 10, "name": "Owner"}
+    assert fake.owner() == {
+        "plex_account_id": 10,
+        "name": "Owner",
+        "thumb": None,
+    }

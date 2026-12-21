@@ -30,6 +30,14 @@ def _text(value: Any) -> str:
     return str(value)
 
 
+def _thumb(value: Any) -> str | None:
+    if isinstance(value, str):
+        text = value.strip()
+        if text:
+            return text
+    return None
+
+
 @runtime_checkable
 class PlexHistoryProvider(Protocol):
     def history(self, since: datetime | None) -> list[dict[str, Any]]: ...
@@ -209,6 +217,7 @@ class PlexApiHistoryProvider:
             return {
                 "plex_account_id": owner_id,
                 "name": _account_display_name(myplex, owner_id),
+                "thumb": _thumb(getattr(myplex, "thumb", None)),
             }
         return None
 
@@ -226,6 +235,7 @@ class PlexApiHistoryProvider:
         owner_id = _cast_int(getattr(myplex, "id", None))
         owner_name = _account_display_name(myplex, owner_id)
         owner_username = _text(getattr(myplex, "username", None)).strip()
+        owner_thumb = _thumb(getattr(myplex, "thumb", None))
         if owner_id is not None:
             seen.add(owner_id)
             result.append(
@@ -233,6 +243,7 @@ class PlexApiHistoryProvider:
                     "plex_account_id": owner_id,
                     "name": owner_name,
                     "username": owner_username,
+                    "thumb": owner_thumb,
                 }
             )
         try:
@@ -259,6 +270,7 @@ class PlexApiHistoryProvider:
                     "plex_account_id": user_id,
                     "name": name,
                     "username": username,
+                    "thumb": _thumb(getattr(user, "thumb", None)),
                 }
             )
         return result

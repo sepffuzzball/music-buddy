@@ -320,6 +320,9 @@ test("demo: switching accounts in one tab never shows the admin's jobs", async (
 test("empty: search asks to link TIDAL first", async ({ page }) => {
   await seed(page, "empty")
   await page.goto("/library")
+  // Library opens on Artists; Albums has the library-wide empty state.
+  await expect(page.getByText("No artists yet")).toBeVisible()
+  await page.getByRole("tab", { name: "Albums" }).click()
   await expect(page.getByText("Your library is empty")).toBeVisible()
   const dialog = await openTidalSearch(page)
   await expect(dialog.getByText("TIDAL isn't linked yet")).toBeVisible()

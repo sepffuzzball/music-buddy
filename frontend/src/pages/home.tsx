@@ -18,6 +18,7 @@ import { PageHeader } from "@/components/page-header"
 import { QueueRow, ReleaseRow } from "@/components/rows"
 import { Section, ViewAllLink } from "@/components/section"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
+import { HouseholdAvatar } from "@/components/user-avatar"
 import { Badge } from "@/components/ui/badge"
 import {
   Card,
@@ -32,7 +33,7 @@ import type { Album } from "@/demo"
 import { useContent } from "@/hooks/use-content"
 import { useNowPlaying } from "@/hooks/use-listening"
 import { useCalendar } from "@/hooks/use-monitoring"
-import { formatDuration, initials, timeAgo } from "@/lib/format"
+import { formatDuration, timeAgo } from "@/lib/format"
 import { clientLabel, playbackPosition } from "@/lib/listening"
 import { addDays, startOfDay, toISODate } from "@/lib/monitoring"
 import { cn } from "@/lib/utils"
@@ -197,11 +198,19 @@ function NowPlayingHero({ item }: { item: NowPlayingItem }) {
 
           <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm text-hero-muted">
             <span className="flex items-center gap-2">
-              <Avatar className="size-6">
-                <AvatarFallback className="bg-hero-accent/20 text-[0.65rem] font-semibold text-hero-accent">
-                  {item.user ? initials(item.user.name) : "?"}
-                </AvatarFallback>
-              </Avatar>
+              {item.user ? (
+                <HouseholdAvatar
+                  user={item.user}
+                  className="size-6"
+                  fallbackClassName="bg-hero-accent/20 text-[0.65rem] font-semibold text-hero-accent"
+                />
+              ) : (
+                <Avatar className="size-6">
+                  <AvatarFallback className="bg-hero-accent/20 text-[0.65rem] font-semibold text-hero-accent">
+                    ?
+                  </AvatarFallback>
+                </Avatar>
+              )}
               <span>
                 <span className="font-medium text-hero-foreground">
                   {listenerName(item)}

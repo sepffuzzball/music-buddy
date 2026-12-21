@@ -305,6 +305,12 @@ def _provider_operation(operation: Any) -> Any:
         raise HTTPException(status_code=502, detail="TIDAL is unavailable") from exc
 
 
+def _clear_artist_tidal_cache(request: Request) -> None:
+    from musicbuddy.api.artists import clear_artist_tidal_cache
+
+    clear_artist_tidal_cache(request)
+
+
 @router.get("/api/tidal", response_model=TidalStatusOut)
 def get_tidal_status(
     request: Request,
@@ -436,6 +442,7 @@ def complete_tidal_download(
         tokens=tokens,
         kind=LINK_KIND_DOWNLOAD,
     )
+    _clear_artist_tidal_cache(request)
     return OkOut(ok=True)
 
 
@@ -503,6 +510,8 @@ def delete_tidal_link(
     if row is not None:
         db.delete(row)
         db.commit()
+    if kind == LINK_KIND_DOWNLOAD:
+        _clear_artist_tidal_cache(request)
     return OkOut(ok=True)
 
 

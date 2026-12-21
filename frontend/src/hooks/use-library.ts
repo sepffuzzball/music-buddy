@@ -17,6 +17,7 @@ import {
   reviewTotal,
   useSession,
   type ApiClient,
+  type ArtistListing,
   type JobAction,
   type LibraryListing,
   type MonitorPolicy,
@@ -215,6 +216,106 @@ export function useLibraryPages(q: string) {
       nextLibraryOffset(pages, params),
     placeholderData: keepPreviousData,
     select: (data) => mergeLibraryPages(data.pages),
+  })
+}
+
+/** Artists per page on the Library's Artists tab. */
+export const ARTISTS_PAGE_SIZE = 50
+
+/**
+ * The next offset for the Artists tab, or undefined once everything is in
+ * hand. An empty page stops paging even if the total claims more, so a
+ * server that shrinks under us never loops.
+ */
+export function nextArtistsOffset(
+  pages: ArtistListing[],
+  pageParams: unknown[],
+  pageSize = ARTISTS_PAGE_SIZE
+): number | undefined {
+  const last = pages.at(-1)
+  if (!last || last.items.length === 0) return undefined
+  const loaded = pages.reduce((n, p) => n + p.items.length, 0)
+  if (loaded >= last.total) return undefined
+  return Number(pageParams.at(-1) ?? 0) + pageSize
+}
+
+/** The Artists tab pages merged (deduped by id) with the latest total. */
+export function mergeArtistPages(pages: ArtistListing[]) {
+  const items = [
+    ...new Map(pages.flatMap((p) => p.items).map((a) => [a.id, a])).values(),
+  ]
+  return { items, total: Math.max(pages.at(-1)?.total ?? 0, items.length) }
+}
+
+/** Library > Artists: by name, filtered on the server, paged on scroll. */
+export function useArtistPages(q: string, enabled = true) {
+  const { client, mode, userId } = useLibraryClient()
+  const query = q.trim()
+  return useInfiniteQuery({
+    enabled,
+    // One quick retry; after that the tab shows Retry instead of looping.
+    retry: 1,
+    // Under library, so monitor and download changes refresh it.
+    queryKey: [...libraryKeys.library(mode, userId), "artists", query],
+    queryFn: ({ pageParam }) =>
+      client.artists({ q: query, offset: pageParam, limit: ARTISTS_PAGE_SIZE }),
+    initialPageParam: 0,
+    getNextPageParam: (_last, pages, _param, params) =>
+      nextArtistsOffset(pages, params),
+    placeholderData: keepPreviousData,
+    select: (data) => mergeArtistPages(data.pages),
+  })
+}
+
+const isStatus = (error: unknown, ...statuses: number[]) =>
+  error instanceof ApiError && statuses.includes(error.status)
+
+/**
+ * Library artists by name for the global search (server-side, so artists
+ * past the first library page are found too). Short queries don't run.
+ */
+export function useArtistSearch(q: string, limit = 8) {
+  const { client, mode, userId } = useLibraryClient()
+  const query = q.trim()
+  return useQuery({
+    queryKey: [
+      ...libraryKeys.library(mode, userId),
+      "artist-search",
+      query,
+      limit,
+    ],
+    queryFn: () => client.artists({ q: query, limit }),
+    enabled: query.length >= 2,
+    staleTime: 15_000,
+    retry: false,
+    placeholderData: keepPreviousData,
+  })
+}
+
+/** The artist page; a 404 is final (no retries). */
+export function useArtistDetail(id: number | null) {
+  const { client, mode, userId } = useLibraryClient()
+  return useQuery({
+    queryKey: [...libraryKeys.library(mode, userId), "artist", id],
+    queryFn: () => client.artist(id!),
+    enabled: id !== null,
+    retry: (count, error) => !isStatus(error, 400, 404) && count < 2,
+  })
+}
+
+/**
+ * TIDAL photo, bio and popular tracks for the artist page. Loaded on its
+ * own so a TIDAL problem never holds up the library sections; the page
+ * offers a retry instead of retrying here.
+ */
+export function useArtistTidal(id: number | null, enabled = true) {
+  const { client, mode, userId } = useLibraryClient()
+  return useQuery({
+    queryKey: ["artists", userId, mode, id, "tidal"],
+    queryFn: () => client.artistTidal(id!),
+    enabled: id !== null && enabled,
+    staleTime: 5 * 60_000,
+    retry: false,
   })
 }
 

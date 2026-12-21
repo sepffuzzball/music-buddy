@@ -2,6 +2,7 @@ import * as React from "react"
 import { Link, useNavigate, useSearch } from "@tanstack/react-router"
 import {
   Check,
+  CircleAlert,
   Disc3,
   ExternalLink,
   EyeOff,
@@ -20,7 +21,6 @@ import { EmptyState } from "@/components/empty-state"
 import {
   ImportLibraryButton,
   LibraryActions,
-  MonitorArtistButton,
   QueueDownloadButton,
   SearchTidalButton,
 } from "@/components/library-actions"
@@ -35,6 +35,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog"
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -55,23 +56,27 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { MetadataReview } from "@/components/metadata-review"
 import { MonitorControl } from "@/components/monitor-dialog"
-import type { Album, ArtistSummary, ReviewItem } from "@/demo"
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
+import type { LibraryArtistSummary } from "@/api"
+import type { Album, ReviewItem } from "@/demo"
 import {
   errorMessage,
   useDebounced,
   useIgnoreReview,
   useLibraryPages,
   useRecycleReview,
+  useArtistPages,
   useResolveReview,
   useReviewActionPending,
   useReviewFile,
 } from "@/hooks/use-library"
 import { useServerSettings, useWanted } from "@/hooks/use-monitoring"
 import { useReviewCounts } from "@/hooks/use-review"
+import { initials } from "@/lib/format"
 import { libraryContent, parseMbid, policyLabel, yearOf } from "@/lib/library"
 import { releaseTypeLabel, wantedStatus } from "@/lib/monitoring"
 
-export const libraryTabs = ["albums", "artists", "wanted", "review"] as const
+export const libraryTabs = ["artists", "albums", "wanted", "review"] as const
 export type LibraryTab = (typeof libraryTabs)[number]
 
 const gridClass =
@@ -149,9 +154,146 @@ function AlbumsGrid({
   )
 }
 
-function ArtistsList({ artists }: { artists: ArtistSummary[] }) {
-  if (!artists.length) {
+/** Cover (or initials) for an artist row. */
+function ArtistAvatar({
+  name,
+  src,
+  className,
+}: {
+  name: string
+  src: string | null
+  className?: string
+}) {
+  return (
+    // Decorative: the row's link is named by the artist.
+    <Avatar className={className} aria-hidden>
+      {src && <AvatarImage src={src} alt="" className="object-cover" />}
+      <AvatarFallback className="bg-primary/12 text-xs font-semibold text-primary">
+        {initials(name)}
+      </AvatarFallback>
+    </Avatar>
+  )
+}
+
+function ArtistRow({ artist }: { artist: LibraryArtistSummary }) {
+  const policy = artist.monitored ? policyLabel(artist.policy) : null
+  return (
+    <li className="flex items-center gap-3 rounded-xl bg-card p-3 ring-1 ring-foreground/10 transition-colors has-[a:hover]:bg-muted/40">
+      <Link
+        to="/library/artists/$artistId"
+        params={{ artistId: String(artist.id) }}
+        className="group flex min-w-0 flex-1 items-center gap-3 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card"
+      >
+        <ArtistAvatar
+          name={artist.name}
+          src={artist.cover}
+          className="size-12"
+        />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-sm font-medium group-hover:underline group-hover:underline-offset-4">
+            {artist.name}
+          </span>
+          <span className="block truncate text-xs text-muted-foreground">
+            {artist.albums} {artist.albums === 1 ? "album" : "albums"}
+            {policy ? ` · ${policy}` : ""}
+          </span>
+        </span>
+      </Link>
+      <MonitorControl
+        artist={{
+          id: artist.id,
+          name: artist.name,
+          monitored: artist.monitored,
+          policy: artist.policy,
+          releaseTypes: artist.release_types,
+        }}
+      />
+    </li>
+  )
+}
+
+/**
+ * Library > Artists: paged by name on the server. A sentinel near the end
+ * loads the next page as it scrolls into view; "Show more" does the same
+ * by keyboard and for anyone without IntersectionObserver.
+ */
+function ArtistsTab({ q }: { q: string }) {
+  const pages = useArtistPages(q)
+  const sentinel = React.useRef<HTMLDivElement>(null)
+  const list = React.useRef<HTMLUListElement>(null)
+  /** Row to focus once a "Show more" page lands (keyboard stays in place). */
+  const focusRow = React.useRef<number | null>(null)
+  const {
+    hasNextPage,
+    isFetchingNextPage,
+    isFetchNextPageError,
+    fetchNextPage,
+  } = pages
+  const loaded = pages.data?.items.length ?? 0
+
+  React.useEffect(() => {
+    const node = sentinel.current
+    // Paused after a failed page until the user retries: no retry loop.
+    if (
+      !node ||
+      !hasNextPage ||
+      isFetchNextPageError ||
+      typeof IntersectionObserver === "undefined"
+    )
+      return
+    // Re-created after every page, so a sentinel still in view asks again;
+    // paging stops once a page comes back empty (see nextArtistsOffset).
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting) && !isFetchingNextPage) {
+          void fetchNextPage()
+        }
+      },
+      { rootMargin: "0px 0px 480px 0px" }
+    )
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [
+    hasNextPage,
+    isFetchingNextPage,
+    isFetchNextPageError,
+    fetchNextPage,
+    loaded,
+  ])
+
+  // After "Show more", focus moves to the first new artist.
+  React.useEffect(() => {
+    const index = focusRow.current
+    if (index === null || loaded <= index) return
+    focusRow.current = null
+    const links =
+      list.current?.querySelectorAll<HTMLAnchorElement>(":scope > li > a") ?? []
+    links[index]?.focus()
+  }, [loaded])
+
+  const showMore = () => {
+    if (isFetchingNextPage) return
+    focusRow.current = loaded
+    void fetchNextPage()
+  }
+
+  if (pages.isPending) return <GridSkeleton />
+  if (!pages.data) {
     return (
+      <p role="alert" className="text-sm text-destructive">
+        Couldn't load artists: {pages.error?.message}
+      </p>
+    )
+  }
+  const { items, total } = pages.data
+  if (!items.length) {
+    return q ? (
+      <EmptyState
+        icon={ListFilter}
+        title="No matching artists"
+        description="Try another name, or search TIDAL for them."
+      />
+    ) : (
       <EmptyState
         icon={MicVocal}
         title="No artists yet"
@@ -162,46 +304,61 @@ function ArtistsList({ artists }: { artists: ArtistSummary[] }) {
     )
   }
   return (
-    <ul className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
-      {artists.map((artist) => (
-        <li
-          key={artist.id}
-          className="flex items-center gap-3 rounded-xl bg-card p-3 ring-1 ring-foreground/10"
+    <div className="flex flex-col gap-4">
+      <ul
+        ref={list}
+        className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3"
+        aria-label="Artists"
+      >
+        {items.map((artist) => (
+          <ArtistRow key={artist.id} artist={artist} />
+        ))}
+      </ul>
+      <div ref={sentinel} aria-hidden />
+      <div className="flex flex-col items-center gap-2">
+        <p
+          className="text-xs text-muted-foreground tabular-nums"
+          aria-live="polite"
         >
-          <AlbumArt src={artist.art} alt="" className="size-12 rounded-full" />
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-sm font-medium">{artist.name}</p>
-            <p className="truncate text-xs text-muted-foreground">
-              {artist.albums} {artist.albums === 1 ? "album" : "albums"}
-              {artist.monitored && artist.policy
-                ? ` · ${policyLabel(artist.policy)}`
-                : ""}
-            </p>
-          </div>
-          {artist.libraryId !== undefined ? (
-            <MonitorControl
-              artist={{
-                id: artist.libraryId,
-                name: artist.name,
-                monitored: artist.monitored,
-                policy: artist.policy,
-                releaseTypes: artist.releaseTypes,
-              }}
-            />
-          ) : artist.tidalId ? (
-            <MonitorArtistButton
-              tidalId={artist.tidalId}
-              name={artist.name}
-              monitored={artist.monitored}
-            />
-          ) : (
-            <Badge variant={artist.monitored ? "soft" : "secondary"}>
-              {artist.monitored ? "Monitored" : "Not monitored"}
-            </Badge>
-          )}
-        </li>
-      ))}
-    </ul>
+          Showing {items.length} of {total} {total === 1 ? "artist" : "artists"}
+        </p>
+        {isFetchNextPageError && (
+          <Alert variant="destructive" className="max-w-md">
+            <CircleAlert />
+            <AlertTitle>Couldn't load more artists</AlertTitle>
+            <AlertDescription>
+              <p>{errorMessage(pages.error)}</p>
+            </AlertDescription>
+          </Alert>
+        )}
+        {hasNextPage && (
+          // aria-disabled, not disabled, so focus stays on it while loading.
+          <Button
+            variant="outline"
+            aria-disabled={isFetchingNextPage || undefined}
+            onClick={showMore}
+          >
+            {isFetchingNextPage ? (
+              <Spinner data-icon="inline-start" />
+            ) : (
+              isFetchNextPageError && <RotateCw data-icon="inline-start" />
+            )}
+            {isFetchNextPageError ? "Retry" : "Show more"}
+          </Button>
+        )}
+      </div>
+      <p className="text-xs text-muted-foreground">
+        Monitoring an artist adds their missing releases to{" "}
+        <Link
+          to="/library"
+          search={{ tab: "wanted" }}
+          className="text-primary underline-offset-4 hover:underline"
+        >
+          Wanted
+        </Link>
+        .
+      </p>
+    </div>
   )
 }
 
@@ -639,17 +796,40 @@ function ShowMore({
   )
 }
 
+/** The library listing failed; shown on the tabs that render it. */
+function LibraryError({ error }: { error: Error | null }) {
+  if (!error) return null
+  return (
+    <p role="alert" className="text-sm text-destructive">
+      Couldn't load the library: {error.message}
+    </p>
+  )
+}
+
 export function LibraryPage() {
   const search = useSearch({ from: "/library" })
   const navigate = useNavigate({ from: "/library" })
-  const tab = search.tab ?? "albums"
+  const tab = search.tab ?? "artists"
   const [filter, setFilter] = React.useState("")
   const q = useDebounced(filter.trim())
-  const pages = useLibraryPages(q)
+  // Each tab runs only the query it filters: Artists pages artists, Albums
+  // and Review filter the library listing. The unfiltered listing still
+  // feeds the header and the Review badge everywhere.
+  const libraryQ = tab === "albums" || tab === "review" ? q : ""
+  const pages = useLibraryPages(libraryQ)
+  const artistPages = useArtistPages(q, tab === "artists")
   const content = React.useMemo(() => libraryContent(pages.data), [pages.data])
   const loading = pages.isPending
   const owners = content.artists.filter((a) => a.albums > 0).length
-  const filtering = pages.isFetching && !pages.isFetchingNextPage && !loading
+  const filtering =
+    tab === "artists"
+      ? artistPages.isFetching &&
+        !artistPages.isFetchingNextPage &&
+        !artistPages.isPending
+      : tab !== "wanted" &&
+        pages.isFetching &&
+        !pages.isFetchingNextPage &&
+        !loading
   const admin = useCurrentUser().role === "admin"
   // Members only see import matches; tag and duplicate review is admin only.
   const counts = useReviewCounts(admin)
@@ -662,7 +842,7 @@ export function LibraryPage() {
       <PageHeader
         title="Library"
         description={
-          content.library.length && !q
+          content.library.length && !libraryQ
             ? `${content.library.length} albums by ${owners} artists, shared by the household.`
             : "Everything in your Plex music library, shared by the household."
         }
@@ -678,8 +858,8 @@ export function LibraryPage() {
       >
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <TabsList>
-            <TabsTrigger value="albums">Albums</TabsTrigger>
             <TabsTrigger value="artists">Artists</TabsTrigger>
+            <TabsTrigger value="albums">Albums</TabsTrigger>
             <TabsTrigger value="wanted">Wanted</TabsTrigger>
             <TabsTrigger value="review">
               Review
@@ -712,16 +892,15 @@ export function LibraryPage() {
             )}
           </InputGroup>
         </div>
-        {pages.error && (
-          <p role="alert" className="text-sm text-destructive">
-            Couldn't load the library: {pages.error.message}
-          </p>
-        )}
+        <TabsContent value="artists">
+          <ArtistsTab q={q} />
+        </TabsContent>
         <TabsContent value="albums" className="flex flex-col gap-6">
+          <LibraryError error={pages.error} />
           {loading ? (
             <GridSkeleton />
           ) : (
-            <AlbumsGrid albums={content.library} filtered={Boolean(q)} />
+            <AlbumsGrid albums={content.library} filtered={Boolean(libraryQ)} />
           )}
           {pages.hasNextPage && pages.data?.moreAlbums && (
             <ShowMore
@@ -731,30 +910,11 @@ export function LibraryPage() {
             />
           )}
         </TabsContent>
-        <TabsContent value="artists" className="flex flex-col gap-4">
-          {loading ? (
-            <GridSkeleton />
-          ) : (
-            <ArtistsList artists={content.artists} />
-          )}
-          {content.artists.length > 0 && (
-            <p className="text-xs text-muted-foreground">
-              Monitoring an artist adds their missing releases to{" "}
-              <Link
-                to="/library"
-                search={{ tab: "wanted" }}
-                className="text-primary underline-offset-4 hover:underline"
-              >
-                Wanted
-              </Link>
-              .
-            </p>
-          )}
-        </TabsContent>
         <TabsContent value="wanted">
           <WantedTable q={q} />
         </TabsContent>
         <TabsContent value="review" className="flex flex-col gap-10">
+          <LibraryError error={pages.error} />
           {admin && <MetadataReview />}
           <section
             aria-labelledby={admin ? "review-imports" : undefined}

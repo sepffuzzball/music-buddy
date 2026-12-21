@@ -101,6 +101,13 @@ Default schedules are five-field cron expressions evaluated in the configured ti
 - Storage uses the numeric plex.tv account ID, not the server-local account ID from webhooks and history. Plex account sync maps server-local accounts from Plex Home and server-shared identities plus the verified owner by unique name or username, provisions listening-only profiles for them, attributes earlier plays for existing unambiguous mappings, and preserves manual links and unlinks. Manual mappings win and are kept. Ambiguous names stay unmapped with a job warning; a unique but wrong name match attributes plays to that profile until an admin corrects it in Settings > Plex accounts. Guest account 0 is never auto-mapped, but an admin may map it manually and that mapping is preserved.
 - In `DEMO_MODE=true`, `POST /api/auth/plex` returns the local URL `/` instead of sending the browser to `app.plex.tv`, and the callback redirects locally to `/`.
 
+## Plex avatars
+
+- Plex sign-in (`GET /api/v2/user`) and Plex account sync store the account's `thumb` URL in `users.plex_thumb`; migration `0018_user_avatar` adds the nullable column. A missing thumbnail does not clear an existing URL.
+- `GET /api/users/{id}/avatar` serves the image itself so browsers never contact plex.tv. Only `https` URLs on `plex.tv` or its subdomains are fetched, and only public IPs are used; the response must be an image (`image/png`, `image/jpeg`, `image/gif` or `image/webp`) of at most 1 MB. Redirects must stay on allowed hosts (at most 3).
+- Any signed-in household member can view avatars of enabled users, the same visibility as names; disabled users' avatars are not served. Successful fetches are cached 24 hours in the web process (bounded in memory) and sent with `Cache-Control: private, max-age=86400`, `ETag` and `X-Content-Type-Options: nosniff`.
+- An avatar that fails validation or redirects off plex.tv (for example some Gravatar-backed pictures) returns 404 and the UI falls back to initials. In `DEMO_MODE`, avatars return 404 and the demo uses inline pictures.
+
 ## Sessions, CSRF and proxies
 
 - Sessions are opaque random tokens stored hashed in PostgreSQL. Cookies are `HttpOnly`, `SameSite=Lax`, `Secure` when `PUBLIC_BASE_URL` is HTTPS, and expire after 30 days idle. The session is rotated on every login.
@@ -119,15 +126,16 @@ Default schedules are five-field cron expressions evaluated in the configured ti
 
 Auth, session and users:
 
-- `GET /api/session` - `{user, csrf, demo, bootstrap}`; `user` is `{id, name, role, theme}` or `null`.
+- `GET /api/session` - `{user, csrf, demo, bootstrap}`; `user` is `{id, name, role, theme, avatar}` or `null`, where `avatar` is a same-origin `/api/users/{id}/avatar?v=<hash>` URL or `null`.
 - `GET /api/version` - `{version}`.
 - `POST /api/auth/bootstrap` - local bootstrap admin login with `{username, password}`.
 - `POST /api/auth/plex` - start Plex sign-in; returns `{url}` for the Plex app.
 - `GET /auth/plex/callback` - browser-bound one-use state callback, redirects to `/`.
 - `POST /api/auth/logout` - revoke the current session and clear cookies.
 - `PATCH /api/me/theme` - `{theme}` with `dark`, `light`, `system`, `tokyo-night`, `tokyo-night-storm`, `tokyo-night-day`, `catppuccin-latte`, `catppuccin-frappe`, `catppuccin-macchiato` or `catppuccin-mocha`.
-- `GET /api/users` - active users (admin). Each row is `{id, name, role, theme, needs_approval, quota_artists_week, quota_gb_week, plex_account_id, login_access}`; `login_access` is `profile`, `granted`, `configured` or `bootstrap`.
+- `GET /api/users` - active users (admin). Each row is `{id, name, role, theme, avatar, needs_approval, quota_artists_week, quota_gb_week, plex_account_id, login_access}`; `avatar` is a same-origin avatar URL or `null`; `login_access` is `profile`, `granted`, `configured` or `bootstrap`.
 - `PATCH /api/users/{user_id}` - set `needs_approval`, weekly `quota_artists_week` / `quota_gb_week`, or grant/revoke member Plex login with `plex_login_granted` (admin). Granting requires a Plex profile with a positive `plex_account_id` not in `PLEX_ADMIN_IDS`/`PLEX_MEMBER_IDS` and not disabled; revoking clears the stored Plex token and sessions.
+- `GET /api/users/{user_id}/avatar` - Plex avatar image proxied by MusicBuddy for any signed-in household member; 404 when the user is disabled, has no stored avatar, or the image cannot be fetched or validates outside allowed https plex.tv hosts (including an off-plex.tv redirect). Successful images are cached 24 hours server-side.
 
 Plex, webhooks and listen ingest:
 
@@ -144,6 +152,7 @@ Plex, webhooks and listen ingest:
 Library, downloads, review and jobs:
 
 - `GET /api/library` - artists, albums and import review items.
+- `GET /api/library/artists` - paged library artists sorted by name (`q`, `offset`, `limit` 1-100, default 50); returns `{items, total}` with each artist's `id`, `name`, `tidal_id`, `mbid`, `monitored`, `policy`, `release_types`, owned `albums` count and `cover`.
 - `POST /api/library/artists` - add or activate an artist (`{tidal_id, name}`, optional `policy` and `release_types`); may return `pending_approval`. MusicBuddy looks up the artist name from TIDAL itself for linking rather than trusting the browser's name. Links to the single unlinked library artist with the same name instead of duplicating; returns 409 when several unlinked same-name library artists exist. For a member whose adds need approval, the link and chosen policy/release types apply only on approval. Oversized tag identifiers are rejected for matching and stored raw values remain in metadata.
 - `POST /api/library/import` - start a library import job (admin).
 - `PATCH /api/library/review/{track_id}` - resolve an import review track's MusicBrainz ID (admin); the match persists for the same track across re-import.
@@ -155,6 +164,8 @@ Library, downloads, review and jobs:
 - `GET /api/jobs/{job_id}/runs` - run history for a job.
 - `POST /api/jobs/{job_id}/{action}` - pause, resume, retry or cancel a job; retry clears that job's previous warnings while keeping its other state.
 - `PATCH /api/artists/{artist_id}` - set `monitored`, `policy` (`all`, `albums`, `albums_eps`, `future`) or `release_types`.
+- `GET /api/artists/{artist_id}` - artist page: artist summary plus `owned` albums, `missing` releases (wanted, queued, downloading or failed) and `upcoming` releases (counted from today in the configured time zone).
+- `GET /api/artists/{artist_id}/tidal` - TIDAL photo (`image`), bio, up to 10 `top_tracks` and `tidal_url`; returns `linked: false` without a TIDAL ID, requires the linked download account (400 when unlinked), and caches successful results 1 hour in the web process; linking or unlinking the download account clears the cache.
 - `GET /api/wanted` - wanted albums and releases.
 - `GET /api/review` - metadata drift and duplicate review items, filterable by kind and status (admin).
 - `GET /api/review/counts` - open review counts (admin).

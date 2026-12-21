@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/dialog"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Separator } from "@/components/ui/separator"
-import { tracklists } from "@/demo"
+import { tracklists, type Album } from "@/demo"
 import { useLibraryContent } from "@/hooks/use-content"
 import { formatBytes, formatDuration, timeAgo } from "@/lib/format"
 import { inLibrary, qualityLabel } from "@/lib/library"
@@ -35,13 +35,19 @@ const statusLabel: Record<string, string> = {
 
 export function AlbumDialog({
   albumId,
+  fallback,
   onOpenChange,
 }: {
   albumId: string | null
+  /** Shown when the library snapshot doesn't have the album (large libraries). */
+  fallback?: Album
   onOpenChange: (open: boolean) => void
 }) {
   const { albums } = useLibraryContent()
-  const album = albumId ? albums.find((a) => a.id === albumId) : undefined
+  const album = albumId
+    ? (albums.find((a) => a.id === albumId) ??
+      (fallback?.id === albumId ? fallback : undefined))
+    : undefined
   const tracks = album ? tracklists[album.id] : undefined
   const owned = album ? inLibrary(album) : false
   const status = album?.status?.toLowerCase()

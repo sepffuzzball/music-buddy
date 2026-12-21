@@ -1,1 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#14171d"/><g fill="none" stroke="#5ee9b5" stroke-width="2.6" stroke-linecap="round"><path d="M7 14v4M11.5 10v12M16 6v20M20.5 11v10M25 14.5v3"/></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <!-- MusicBuddy mark: lucide AudioWaveform (lucide-react 1.94.0) on the sidebar
+       primary tile. Tile = 12% sidebar-primary over sidebar, glyph =
+       sidebar-primary, from src/styles/themes/light.css and dark.css. -->
+  <style>
+    .tile { fill: #d4e3e1; }
+    .glyph { stroke: #006a49; }
+    @media (prefers-color-scheme: dark) {
+      .tile { fill: #112521; }
+      .glyph { stroke: #5bf0b8; }
+    }
+  </style>
+  <rect class="tile" width="24" height="24" rx="5.5" />
+  <path
+    class="glyph"
+    transform="translate(2 2) scale(0.8333)"
+    fill="none"
+    stroke-width="2.4"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    d="M2 13a2 2 0 0 0 2-2V7a2 2 0 0 1 4 0v13a2 2 0 0 0 4 0V4a2 2 0 0 1 4 0v13a2 2 0 0 0 4 0v-4a2 2 0 0 1 2-2"
+  />
+</svg>

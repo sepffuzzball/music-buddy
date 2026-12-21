@@ -545,8 +545,18 @@ class _DeferredTidalProvider:
     ) -> list[dict[str, Any]]:
         return self._get().similar_artists(artist_tidal_id, limit)
 
-    def artist_details(self, artist_tidal_id: str) -> dict[str, Any] | None:
-        return self._get().artist_details(artist_tidal_id)
+    def artist_details(
+        self,
+        artist_tidal_id: str,
+        *,
+        top_tracks_limit: int = 5,
+        include_bio: bool = False,
+    ) -> dict[str, Any] | None:
+        return self._get().artist_details(
+            artist_tidal_id,
+            top_tracks_limit=top_tracks_limit,
+            include_bio=include_bio,
+        )
 
     def top_album(
         self,

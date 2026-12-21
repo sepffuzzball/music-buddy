@@ -27,6 +27,7 @@ class PlexAccount:
     id: int
     username: str
     email: str | None = None
+    thumb: str | None = None
 
 
 @runtime_checkable
@@ -67,10 +68,17 @@ def _parse_account(data: Any) -> PlexAccount:
     if not isinstance(username, str) or not username:
         username = f"Plex {account_id}"
     email = data.get("email")
+    raw_thumb = data.get("thumb")
+    thumb = (
+        raw_thumb.strip()
+        if isinstance(raw_thumb, str) and raw_thumb.strip()
+        else None
+    )
     return PlexAccount(
         id=account_id,
         username=username,
         email=str(email) if isinstance(email, str) and email else None,
+        thumb=thumb,
     )
 
 

@@ -278,7 +278,8 @@ export function MonitorArtistButton({
   )
 }
 
-function CatalogAlbumRow({
+/** A TIDAL release with its download action (or where it already is). */
+export function CatalogAlbumRow({
   album,
   status,
 }: {
@@ -428,17 +429,21 @@ function ArtistAlbums({
 export function TidalSearchDialog({
   open,
   onOpenChange,
+  initialQuery = "",
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
+  /** What the search box starts with, e.g. an artist's name. */
+  initialQuery?: string
 }) {
-  const [input, setInput] = React.useState("")
+  const [input, setInput] = React.useState(initialQuery)
   const [artist, setArtist] = React.useState<CatalogArtist | null>(null)
   const q = useDebounced(input)
   const tidal = useTidalStatus()
   // The shared download account powers the catalog; personal links never do.
   const linked = tidal.data ? tidal.data.download : true
-  const search = useCatalogSearch(linked ? q : "")
+  // Only while open: a prefilled box must not search in the background.
+  const search = useCatalogSearch(linked && open ? q : "")
   const index = useLibraryIndex()
   const statusOf = (id: string) => index.albums.get(id)
 
@@ -509,7 +514,7 @@ export function TidalSearchDialog({
       onOpenChange={(next) => {
         onOpenChange(next)
         if (!next) {
-          setInput("")
+          setInput(initialQuery)
           setArtist(null)
         }
       }}
@@ -550,17 +555,28 @@ export function TidalSearchDialog({
 
 export function SearchTidalButton({
   variant = "default",
+  size,
+  initialQuery,
+  children = "Search TIDAL",
 }: {
   variant?: "default" | "outline"
+  size?: "sm" | "default"
+  /** Prefills the search, e.g. with an artist's name. */
+  initialQuery?: string
+  children?: React.ReactNode
 }) {
   const [open, setOpen] = React.useState(false)
   return (
     <>
-      <Button variant={variant} onClick={() => setOpen(true)}>
+      <Button variant={variant} size={size} onClick={() => setOpen(true)}>
         <Search data-icon="inline-start" />
-        Search TIDAL
+        {children}
       </Button>
-      <TidalSearchDialog open={open} onOpenChange={setOpen} />
+      <TidalSearchDialog
+        open={open}
+        onOpenChange={setOpen}
+        initialQuery={initialQuery}
+      />
     </>
   )
 }

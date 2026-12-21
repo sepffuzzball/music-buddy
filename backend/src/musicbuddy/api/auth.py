@@ -18,6 +18,7 @@ from sqlalchemy import delete, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from musicbuddy.api.avatars import avatar_path
 from musicbuddy.api.schemas import (
     BootstrapIn,
     OkOut,
@@ -71,7 +72,7 @@ class DemoState:
         self._rate_events: dict[str, deque[float]] = {}
 
     def user(self) -> UserOut:
-        return UserOut(id=1, name="Demo", role="admin", theme=self.theme)
+        return UserOut(id=1, name="Demo", role="admin", theme=self.theme, avatar=None)
 
     def allow(
         self,
@@ -282,6 +283,7 @@ def public_user(user: User) -> UserOut:
         name=user.name,
         role=cast(Role, user.role),
         theme=cast(Theme, user.theme),
+        avatar=avatar_path(user.id, user.plex_thumb),
     )
 
 
@@ -317,6 +319,7 @@ def serialize_admin_user(user: User, settings: Settings) -> AdminUserOut:
         name=user.name,
         role=_effective_role(user, settings),
         theme=cast(Theme, user.theme),
+        avatar=avatar_path(user.id, user.plex_thumb),
         needs_approval=bool(user.needs_approval),
         quota_artists_week=user.quota_artists_week,
         quota_gb_week=user.quota_gb_week,
@@ -464,6 +467,7 @@ def list_users(request: Request) -> list[AdminUserOut]:
                 name=demo_user.name,
                 role=demo_user.role,
                 theme=demo_user.theme,
+                avatar=None,
                 needs_approval=False,
                 quota_artists_week=None,
                 quota_gb_week=None,
@@ -646,6 +650,7 @@ async def plex_callback(request: Request) -> Response:
                     auth_source="plex",
                     plex_account_id=account.id,
                     plex_token_encrypted=encrypted_token,
+                    plex_thumb=account.thumb,
                     disabled=False,
                     needs_approval=False,
                     plex_login_granted=False,
@@ -683,6 +688,8 @@ async def plex_callback(request: Request) -> Response:
         user.role = desired_role
         user.auth_source = "plex"
         user.plex_token_encrypted = encrypted_token
+        if account.thumb is not None:
+            user.plex_thumb = account.thumb
         if user.theme not in (
             "system",
             "light",

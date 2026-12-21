@@ -10,7 +10,11 @@
 import type {
   AppNotification,
   Approval,
+  ArtistDetail,
+  ArtistListing,
   ArtistMonitoring,
+  ArtistTidal,
+  ArtistUpcoming,
   CalendarRelease,
   CatalogAlbum,
   CatalogArtist,
@@ -22,6 +26,7 @@ import type {
   JobsListing,
   LibraryAlbum,
   LibraryArtist,
+  LibraryArtistSummary,
   LibraryListing,
   Limits,
   LoginAccess,
@@ -1153,7 +1158,231 @@ function demoLibraryState(now = Date.now()): LibrarySimState {
     (title) => state.albums.find((a) => a.title === title),
     now
   )
+  seedArtistShelf(state)
   return state
+}
+
+/**
+ * Made-up artists from the Plex import with nothing matched yet, so the
+ * Artists tab has more than one page. Names share no words with the real
+ * sample artists, so catalog and library searches stay as they were.
+ */
+const SHELF_ARTISTS = [
+  "Amber Static",
+  "Aurora Lanes",
+  "Basement Comets",
+  "Birch Tapes",
+  "Cassette Gardens",
+  "Cedar Smoke",
+  "Coral Telephone",
+  "Copper Moth",
+  "Desert Echo",
+  "Dove Street",
+  "Ember Fields",
+  "Fern Theory",
+  "Gold Harbor",
+  "Gentle Riot",
+  "Harbor Lights Ensemble",
+  "Hollow Pines",
+  "Indigo Wires",
+  "Ivory Tides",
+  "Juniper Static",
+  "Kite Assembly",
+  "Lantern Bay",
+  "Lilac Engine",
+  "Marble Sea",
+  "Moonlit Arcade",
+  "Neon Orchard",
+  "Night Bus Radio",
+  "Northern Quilt",
+  "Olive Season",
+  "Opal Driver",
+  "Paper Satellites",
+  "Quiet Atlas",
+  "Rosewater Union",
+  "Saffron Days",
+  "Silver Ferns",
+  "Slow Meadow",
+  "Teal Horizon",
+  "Velvet Arcade",
+  "Willow Frequency",
+  "Yellow Kites",
+  "Zephyr Lane",
+]
+
+/** The one sample artist TIDAL has never matched (no tidal_id). */
+export const UNLINKED_DEMO_ARTIST = "Marigold Choir"
+
+function seedArtistShelf(state: LibrarySimState) {
+  SHELF_ARTISTS.forEach((name, i) => {
+    state.artists.push({
+      id: state.nextId++,
+      name,
+      tidal_id: String(5_000 + i * 11),
+      monitored: false,
+      policy: "all",
+      release_types: [...DEFAULT_RELEASE_TYPES],
+    })
+  })
+  const artist: LibraryArtist = {
+    id: state.nextId++,
+    name: UNLINKED_DEMO_ARTIST,
+    tidal_id: null,
+    monitored: false,
+    policy: "all",
+    release_types: [...DEFAULT_RELEASE_TYPES],
+  }
+  state.artists.push(artist)
+  state.albums.push({
+    id: state.nextId++,
+    title: "Songs from the Hayloft",
+    artist: artist.name,
+    artist_id: artist.id,
+    tidal_id: null,
+    cover: null,
+    date: "2016-05-20",
+    kind: "ALBUM",
+    status: "present",
+    tracks: 11,
+    quality: "LOSSLESS",
+  })
+}
+
+interface DemoArtistExtras {
+  /** A local stand-in for the TIDAL artist photo (the demo never fetches). */
+  image?: string
+  bio: string
+  tracks: [title: string, album: string | null, seconds: number][]
+}
+
+/** What TIDAL would say about a few sample artists (written for the demo). */
+const DEMO_ARTIST_EXTRAS: Record<string, DemoArtistExtras> = {
+  "Tame Impala": {
+    image: "/art/currents.jpg",
+    bio: "Tame Impala began as a bedroom recording project in Perth and grew into one of the defining psychedelic pop acts of its era. In the studio it is essentially one person writing, playing and producing nearly everything, layering fuzzed guitars, phased drums and analog synths into songs about change, doubt and moving on. On stage it becomes a full band with a light show to match. Early records leaned on sixties-style guitar haze; later ones traded much of the fuzz for disco basslines, glossy keyboards and dance-floor tempos, without losing the melancholy at the center of the songs.",
+    tracks: [
+      ["The Less I Know the Better", "Currents", 216],
+      ["Let It Happen", "Currents", 467],
+      ["Borderline", "The Slow Rush", 237],
+      ["New Person, Same Old Mistakes", "Currents", 361],
+      ["Feels Like We Only Go Backwards", "Lonerism", 193],
+      ["Elephant", "Lonerism", 211],
+    ],
+  },
+  Khruangbin: {
+    image: "/art/mordechai.jpg",
+    bio: "A Texas trio built around bass, guitar and drums, Khruangbin blends surf guitar, dub space and funk grooves with sounds from records collected all over the world. Most of their songs are instrumental and unhurried, and the few vocals tend to arrive as murmured harmonies.",
+    tracks: [
+      ["Time (You and I)", "Mordechai", 232],
+      ["Maria También", "Con Todo El Mundo", 197],
+      ["People Everywhere (Still Alive)", null, 258],
+      ["So We Won't Forget", "Mordechai", 214],
+    ],
+  },
+  Radiohead: {
+    bio: "An English band from Oxfordshire that went from guitar anthems to electronic experiments and back again, Radiohead are known for restless reinvention and for releasing albums on their own terms.",
+    tracks: [
+      ["Weird Fishes/Arpeggi", "In Rainbows", 318],
+      ["Reckoner", "In Rainbows", 290],
+      ["Nude", "In Rainbows", 255],
+      ["House of Cards", "In Rainbows", 328],
+      ["Jigsaw Falling into Place", "In Rainbows", 249],
+    ],
+  },
+  Caribou: {
+    bio: "The main project of a Canadian producer with a mathematics doctorate, Caribou turns warm, hand-played sounds into dance music that feels intimate rather than loud.",
+    tracks: [
+      ["Never Come Back", "Suddenly", 302],
+      ["Home", "Suddenly", 253],
+      ["You and I", "Suddenly", 283],
+    ],
+  },
+  "Beach House": {
+    bio: "A Baltimore duo making slow, reverb-soaked dream pop, Beach House build songs from organ drones, drum machines and a voice that seems to hover over everything.",
+    tracks: [
+      ["Space Song", null, 320],
+      ["Once Twice Melody", "Once Twice Melody", 289],
+      ["Superstar", "Once Twice Melody", 361],
+    ],
+  },
+  "Glass Animals": {
+    tracks: [
+      ["Heat Waves", "Dreamland", 238],
+      ["Tangerine", "Dreamland", 213],
+      ["Your Love (Déjà Vu)", "Dreamland", 236],
+    ],
+    bio: "An Oxford band that pairs wonky, sample-heavy production with hooks big enough for stadiums.",
+  },
+}
+
+/** GET /api/library/artists rows: owned album count and a cover. */
+function artistSummary(state: LibrarySimState, artist: LibraryArtist) {
+  const theirs = state.albums.filter((a) => a.artist_id === artist.id)
+  const owned = theirs.filter((a) => !NOT_OWNED.has(a.status))
+  return {
+    id: artist.id,
+    name: artist.name,
+    tidal_id: artist.tidal_id,
+    mbid: null,
+    monitored: artist.monitored,
+    policy: artist.policy,
+    release_types: artist.release_types ?? [...DEFAULT_RELEASE_TYPES],
+    albums: owned.length,
+    cover:
+      owned.find((a) => a.cover)?.cover ??
+      theirs.find((a) => a.cover)?.cover ??
+      null,
+  } satisfies LibraryArtistSummary
+}
+
+/** Album statuses that are not (yet) in the library. */
+const NOT_OWNED = new Set([
+  "wanted",
+  "missing",
+  "queued",
+  "downloading",
+  "failed",
+  "skipped",
+  "unavailable",
+  "pending_approval",
+])
+
+const MISSING = new Set([
+  "wanted",
+  "missing",
+  "queued",
+  "downloading",
+  "failed",
+  "pending_approval",
+])
+
+function artistTidal(artist: LibraryArtist): ArtistTidal {
+  if (!artist.tidal_id) {
+    return {
+      linked: false,
+      image: null,
+      bio: null,
+      top_tracks: [],
+      tidal_url: null,
+    }
+  }
+  const extras = DEMO_ARTIST_EXTRAS[artist.name]
+  return {
+    linked: true,
+    image: extras?.image ?? null,
+    bio: extras?.bio ?? null,
+    top_tracks: (extras?.tracks ?? []).map(([title, album, duration], i) => {
+      const id = String(Number(artist.tidal_id) * 100 + i + 1)
+      return {
+        id,
+        title,
+        album,
+        duration,
+        url: `https://tidal.com/browse/track/${id}`,
+      }
+    }),
+    tidal_url: `https://tidal.com/browse/artist/${artist.tidal_id}`,
+  }
 }
 
 /** A few matched albums and a longer queue of low-confidence tracks. */
@@ -2432,6 +2661,10 @@ function handleLibrary(
     requireLinked(state)
     const id = decodeURIComponent(m[1]!)
     if (!demoCatalog.artists.some((a) => a.id === id)) {
+      // Matched library artists the sample catalog has no releases for.
+      if (state.artists.some((a) => a.tidal_id === id)) {
+        return { status: 200, body: [] }
+      }
       throw new SimError(404, "Artist not found on TIDAL")
     }
     return {
@@ -2440,6 +2673,76 @@ function handleLibrary(
         .filter((a) => a.artist_id === id)
         .map(stripCatalog),
     }
+  }
+
+  if (route === "GET /api/library/artists") {
+    const q = param("q").trim()
+    const offset = Number(param("offset") || 0)
+    const limit = Number(param("limit") || 50)
+    if (!(Number.isInteger(limit) && limit >= 1 && limit <= 100)) {
+      throw new SimError(422, "limit must be between 1 and 100")
+    }
+    if (!(Number.isInteger(offset) && offset >= 0)) {
+      throw new SimError(422, "offset must be 0 or more")
+    }
+    const rows = state.artists
+      .filter((a) => !q || matches(q, a.name))
+      .sort((a, b) => a.name.localeCompare(b.name) || a.id - b.id)
+    const listing: ArtistListing = {
+      items: rows
+        .slice(offset, offset + limit)
+        .map((a) => artistSummary(state, a)),
+      total: rows.length,
+    }
+    return { status: 200, body: listing }
+  }
+  if ((m = route.match(/^GET \/api\/artists\/(\d+)$/))) {
+    const artist = state.artists.find((a) => a.id === Number(m![1]))
+    if (!artist) throw new SimError(404, "Artist not found")
+    const theirs = state.albums
+      .filter((a) => a.artist_id === artist.id)
+      .sort((a, b) => (b.date ?? "").localeCompare(a.date ?? ""))
+    const today = dayISO(new Date())
+    const detail: ArtistDetail = {
+      artist: artistSummary(state, artist),
+      owned: theirs.filter((a) => !NOT_OWNED.has(a.status)),
+      missing: theirs.filter((a) => MISSING.has(a.status)),
+      upcoming: state.releases
+        .filter((r) => r.artist_id === artist.id && r.date >= today)
+        .sort((a, b) => a.date.localeCompare(b.date))
+        .map((r): ArtistUpcoming => ({
+          id: r.id,
+          title: r.title,
+          kind: r.kind,
+          release_date: r.date,
+          status: r.status,
+          tidal_id: null,
+          cover: r.cover,
+        })),
+    }
+    return { status: 200, body: detail }
+  }
+  if ((m = route.match(/^GET \/api\/artists\/(\d+)\/tidal$/))) {
+    const artist = state.artists.find((a) => a.id === Number(m![1]))
+    if (!artist) throw new SimError(404, "Artist not found")
+    if (!state.tidal.download) {
+      throw new SimError(
+        400,
+        "Link the shared TIDAL download account to see TIDAL artist details."
+      )
+    }
+    const tidal = state.providers.find((p) => p.provider === "tidal")
+    if (
+      artist.tidal_id &&
+      tidal?.blocked_until &&
+      new Date(tidal.blocked_until).getTime() > Date.now()
+    ) {
+      throw new SimError(
+        503,
+        "TIDAL is rate limiting requests. Try again in a few minutes."
+      )
+    }
+    return { status: 200, body: artistTidal(artist) }
   }
 
   if (route === "GET /api/library") {
@@ -2459,9 +2762,11 @@ function handleLibrary(
     // Like the server: one offset/limit pages albums and review alike, and
     // each reports its own total.
     const listing: LibraryListing = {
+      // Paged like the server's: the same offset/limit by name.
       artists: state.artists
         .filter((a) => !q || matches(q, a.name))
-        .sort((a, b) => a.name.localeCompare(b.name)),
+        .sort((a, b) => a.name.localeCompare(b.name) || a.id - b.id)
+        .slice(offset, offset + limit),
       albums: albumsOut.slice(offset, offset + limit),
       review: reviewOut.slice(offset, offset + limit),
       total: albumsOut.length,
@@ -3130,6 +3435,14 @@ function defaultStore(): KeyValueStore {
 /* Fake API (dev only)                                                      */
 /* ------------------------------------------------------------------------ */
 
+/**
+ * A drawn stand-in for a Plex profile picture. Inline, so the demo never
+ * fetches one (a real server answers /api/users/{id}/avatar?v=...).
+ */
+export const DEMO_AVATAR = `data:image/svg+xml,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f59e0b"/><stop offset="1" stop-color="#db2777"/></linearGradient></defs><rect width="64" height="64" fill="url(#g)"/><circle cx="32" cy="25" r="11" fill="#fff7ed"/><path d="M12 60c2-12 10-19 20-19s18 7 20 19z" fill="#fff7ed"/></svg>'
+)}`
+
 /** People who can sign in to the demo (bootstrap admin and configured). */
 export const demoUsers: User[] = [
   {
@@ -3139,6 +3452,7 @@ export const demoUsers: User[] = [
     theme: "dark",
     plex_account_id: null,
     login_access: "bootstrap",
+    avatar: null,
   },
   {
     id: 2,
@@ -3147,6 +3461,7 @@ export const demoUsers: User[] = [
     theme: "system",
     plex_account_id: 2_873_102,
     login_access: "configured",
+    avatar: DEMO_AVATAR,
   },
   {
     id: 3,
@@ -3155,6 +3470,7 @@ export const demoUsers: User[] = [
     theme: "light",
     plex_account_id: 3_390_447,
     login_access: "configured",
+    avatar: null,
   },
 ]
 
@@ -3170,6 +3486,7 @@ export const demoProfiles: User[] = [
     theme: "system",
     plex_account_id: 4_118_902,
     login_access: "profile",
+    avatar: null,
   },
   {
     id: 5,
@@ -3178,6 +3495,7 @@ export const demoProfiles: User[] = [
     theme: "system",
     plex_account_id: 5_602_177,
     login_access: "profile",
+    avatar: null,
   },
   {
     id: 6,
@@ -3186,6 +3504,7 @@ export const demoProfiles: User[] = [
     theme: "system",
     plex_account_id: 4_870_215,
     login_access: "granted",
+    avatar: null,
   },
 ]
 

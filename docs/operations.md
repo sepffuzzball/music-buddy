@@ -365,7 +365,7 @@ with one replica.
   calls serialize. A process waits up to `MIGRATION_LOCK_TIMEOUT_S` seconds
   (default 600) for the lock before failing with a retry message. The queue
   schema is applied by revision `0002_queue`; other revisions run in order
-  through `0017_plex_login` (the current migration head).
+  through `0018_user_avatar` (the current migration head).
 - Revision `0014_m5_perf` builds its indexes concurrently with
   `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, so it does not block writers. It
   can take longer on large `listens` tables, and it is safe to re-run: a valid
@@ -384,6 +384,10 @@ with one replica.
 - Revision `0017_plex_login` adds `users.plex_login_granted` so admin login
   grants stay separate from Plex profile and role state. Its downgrade drops
   the column, so explicit member login grants are lost.
+- Revision `0018_user_avatar` adds nullable `users.plex_thumb` to store each
+  user's plex.tv avatar URL. Its downgrade drops the column, so stored avatar
+  URLs are lost and avatars fall back to initials until people sign in or Plex
+  account sync runs again.
 - `GET /readyz` returns 200 only when the database is reachable and the
   current Alembic revision equals the image's head. During a rollout, watch
   readiness and the init container logs:
@@ -435,9 +439,12 @@ A code rollback means running the previous image against a schema it expects:
 
 Downgrade caveats:
 
-- Every revision from `0001_initial` through `0017_plex_login` has a `downgrade()`,
+- Every revision from `0001_initial` through `0018_user_avatar` has a `downgrade()`,
   but downgrades are destructive for the data added by that revision. Read
   the target revision's `downgrade()` before running it.
+- `0018_user_avatar` drops `users.plex_thumb`, so stored Plex avatar URLs are
+  lost until `Plex accounts sync` or a person's next Plex sign-in restores
+  them.
 - `0017_plex_login` drops `users.plex_login_granted`, so member Plex login
   grants made on `Users` must be granted again after re-upgrading.
 - `0013_m5` drops `review_items` and `albums.verified_at`, maps the newer

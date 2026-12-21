@@ -35,6 +35,7 @@ class User(Base):
     password_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     plex_account_id: Mapped[int | None] = mapped_column(BigInteger, unique=True, nullable=True)
     plex_token_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    plex_thumb: Mapped[str | None] = mapped_column(Text, nullable=True)
     disabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     needs_approval: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
