@@ -11,11 +11,11 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, distinct, func, or_, select
 from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.orm import Session
 
-from musicbuddy.api import access, tidal
+from musicbuddy.api import access, import_review, tidal
 from musicbuddy.api.library import AlbumOut, _contains, _search_term, album_out
 from musicbuddy.api.monitor import _release_cover
 from musicbuddy.core import settings_store
@@ -23,7 +23,15 @@ from musicbuddy.core.artwork import album_cover_url
 from musicbuddy.core.config import Settings
 from musicbuddy.core.security import utcnow
 from musicbuddy.db.models import User
-from musicbuddy.db.music import Album, Artist, Link, Release, Track
+from musicbuddy.db.music import (
+    REVIEW_THRESHOLD,
+    Album,
+    Artist,
+    Job,
+    Link,
+    Release,
+    Track,
+)
 from musicbuddy.providers.tidal import DOWNLOAD_LINK_KEY
 
 router = APIRouter()
@@ -84,6 +92,44 @@ class ArtistTidalOut(BaseModel):
     bio: str | None
     top_tracks: list[ArtistTidalTrackOut]
     tidal_url: str | None
+
+
+class SummaryArtistsOut(BaseModel):
+    total: int
+    monitored: int
+    in_library: int
+
+
+class SummaryAlbumsOut(BaseModel):
+    owned: int
+    tracks: int
+    artists: int
+    by_kind: dict[str, int]
+
+
+class SummaryWantedOut(BaseModel):
+    total: int
+    wanted: int
+    queued: int
+    downloading: int
+    failed: int
+    artists: int
+
+
+class SummaryUpcomingOut(BaseModel):
+    total: int
+
+
+class SummaryReviewOut(BaseModel):
+    open: int
+
+
+class LibrarySummaryOut(BaseModel):
+    artists: SummaryArtistsOut
+    albums: SummaryAlbumsOut
+    wanted: SummaryWantedOut
+    upcoming: SummaryUpcomingOut
+    review: SummaryReviewOut
 
 
 _CACHE_MISS = object()
@@ -264,7 +310,7 @@ def _album_outputs(
 def list_artists(
     q: str | None = None,
     offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, ge=1, le=MAX_ARTIST_LIMIT),
+    limit: int | None = Query(default=None, ge=1, le=MAX_ARTIST_LIMIT),
     db: Session = Depends(access.database),
     _current: User = Depends(access.user),
 ) -> ArtistListOut:
@@ -275,16 +321,145 @@ def list_artists(
 
     total_raw = db.scalar(select(func.count(Artist.id)).where(*conditions))
     total = int(total_raw or 0)
-    artists = list(
-        db.scalars(
-            select(Artist)
-            .where(*conditions)
-            .order_by(func.lower(Artist.name), Artist.id)
-            .offset(offset)
-            .limit(limit)
-        ).all()
+    artist_stmt = (
+        select(Artist)
+        .where(*conditions)
+        .order_by(func.lower(Artist.name), Artist.id)
+        .offset(offset)
     )
+    if limit is not None:
+        artist_stmt = artist_stmt.limit(limit)
+    artists = list(db.scalars(artist_stmt).all())
     return ArtistListOut(items=_artist_summaries(db, artists), total=total)
+
+
+@router.get("/api/library/summary", response_model=LibrarySummaryOut)
+def get_library_summary(
+    request: Request,
+    response: Response,
+    db: Session = Depends(access.database),
+    _current: User = Depends(access.user),
+) -> LibrarySummaryOut:
+    response.headers["Cache-Control"] = "private, max-age=30"
+
+    artist_total, artist_monitored = db.execute(
+        select(
+            func.count(Artist.id),
+            func.count(Artist.id).filter(Artist.monitored.is_(True)),
+        )
+    ).one()
+
+    kind_rows = db.execute(
+        select(Album.kind, func.count(Album.id))
+        .where(Album.status == "owned")
+        .group_by(Album.kind)
+    ).all()
+    by_kind = {str(kind): int(count) for kind, count in kind_rows}
+
+    owned_albums, owned_tracks, owned_artists = db.execute(
+        select(
+            func.count(distinct(Album.id)),
+            func.count(Track.id),
+            func.count(distinct(Album.artist_id)),
+        )
+        .select_from(Album)
+        .outerjoin(Track, Track.album_id == Album.id)
+        .where(Album.status == "owned")
+    ).one()
+
+    pending_download = (
+        select(Job.id)
+        .where(
+            Job.kind == "download",
+            Job.status == "pending_approval",
+            Album.tidal_id.is_not(None),
+            func.jsonb_extract_path_text(Job.payload, "tidal_id") == Album.tidal_id,
+        )
+        .exists()
+    )
+    wanted_visible = or_(
+        and_(
+            Album.status.in_(MISSING_STATUSES),
+            Artist.monitored.is_(True),
+        ),
+        pending_download,
+    )
+    wanted_row = db.execute(
+        select(
+            func.count(Album.id),
+            func.count(Album.id).filter(
+                and_(Artist.monitored.is_(True), Album.status == "wanted")
+            ),
+            func.count(Album.id).filter(
+                and_(Artist.monitored.is_(True), Album.status == "queued")
+            ),
+            func.count(Album.id).filter(
+                and_(Artist.monitored.is_(True), Album.status == "downloading")
+            ),
+            func.count(Album.id).filter(
+                and_(Artist.monitored.is_(True), Album.status == "failed")
+            ),
+            func.count(distinct(Album.artist_id)).filter(
+                and_(
+                    Artist.monitored.is_(True),
+                    Album.status.in_(MISSING_STATUSES),
+                )
+            ),
+        )
+        .select_from(Album)
+        .join(Artist, Album.artist_id == Artist.id)
+        .where(wanted_visible)
+    ).one()
+    wanted_total, wanted, queued, downloading, failed, wanted_artists = wanted_row
+
+    app_settings = settings_store.load(
+        db, getattr(request.app.state.settings, "app_key", None)
+    )
+    today = utcnow().astimezone(ZoneInfo(app_settings.timezone)).date()
+    upcoming_total = db.scalar(
+        select(func.count(Release.id)).where(
+            or_(
+                and_(
+                    Release.release_date.is_not(None),
+                    Release.release_date >= today,
+                ),
+                and_(
+                    Release.release_date.is_(None),
+                    Release.status == "announced",
+                ),
+            )
+        )
+    )
+    review_open = db.scalar(
+        select(func.count(Track.id)).where(
+            Track.confidence < REVIEW_THRESHOLD,
+            import_review.visible_review_condition(),
+        )
+    )
+
+    return LibrarySummaryOut(
+        artists=SummaryArtistsOut(
+            total=int(artist_total or 0),
+            monitored=int(artist_monitored or 0),
+            in_library=int(owned_artists or 0),
+        ),
+        albums=SummaryAlbumsOut(
+            owned=int(owned_albums or 0),
+            tracks=int(owned_tracks or 0),
+            artists=int(owned_artists or 0),
+            by_kind=by_kind,
+        ),
+        wanted=SummaryWantedOut(
+            total=int(wanted_total or 0),
+            wanted=int(wanted or 0),
+            queued=int(queued or 0),
+            downloading=int(downloading or 0),
+            failed=int(failed or 0),
+            artists=int(wanted_artists or 0),
+        ),
+        upcoming=SummaryUpcomingOut(total=int(upcoming_total or 0)),
+        review=SummaryReviewOut(open=int(review_open or 0)),
+    )
 
 
 @router.get("/api/artists/{artist_id}", response_model=ArtistDetailOut)

@@ -87,7 +87,7 @@ async function noHorizontalOverflow(page: Page) {
 
 /**
  * Breaks (or mends) the simulated library so any request that sorts the
- * artists fails, as a server error would. Rows already loaded stay cached.
+ * artists fails, as a server error would.
  */
 async function breakArtists(page: Page, broken: boolean) {
   await page.evaluate((b) => {
@@ -105,6 +105,28 @@ async function breakArtists(page: Page, broken: boolean) {
     }
     sessionStorage.setItem(key, JSON.stringify(state))
   }, broken)
+}
+
+/** Adds `n` artists that sort first ("Aardvark Tape 000"...); reload after. */
+async function addArtists(page: Page, n: number) {
+  await page.evaluate((count) => {
+    const key = "musicbuddy.demo-library"
+    const state = JSON.parse(sessionStorage.getItem(key)!) as {
+      nextId: number
+      artists: Record<string, unknown>[]
+    }
+    for (let i = 0; i < count; i++) {
+      state.artists.push({
+        id: state.nextId++,
+        name: `Aardvark Tape ${String(i).padStart(3, "0")}`,
+        tidal_id: null,
+        monitored: false,
+        policy: "all",
+        release_types: ["album"],
+      })
+    }
+    sessionStorage.setItem(key, JSON.stringify(state))
+  }, n)
 }
 
 /** Counts reads of the simulated library: one per demo API request. */
@@ -131,11 +153,15 @@ async function openArtist(page: Page, name: string) {
   await expect(heading(page, name)).toBeVisible()
 }
 
-test("Library opens on Artists and loads more as you scroll", async ({
+test("Library opens on Artists with every artist in one load", async ({
   page,
 }) => {
   await seed(page)
+  const reads = await countDemoRequests(page)
   await page.goto("/library")
+  await expect(heading(page, "Library")).toBeVisible()
+  await addArtists(page, 120)
+  await page.reload()
   await expect(page.getByRole("tab", { name: "Artists" })).toHaveAttribute(
     "aria-selected",
     "true"
@@ -146,17 +172,32 @@ test("Library opens on Artists and loads more as you scroll", async ({
   const rows = panel
     .getByRole("list", { name: "Artists" })
     .getByRole("listitem")
-  await expect(rows).toHaveCount(50)
-  const status = panel.getByText(/^Showing \d+ of \d+ artists$/)
-  await expect(status).toHaveText(/^Showing 50 of 6\d artists$/)
-  const total = Number((await status.textContent())!.match(/of (\d+)/)![1])
-
-  // Reaching the end of the list loads the rest, then stops.
-  await status.scrollIntoViewIfNeeded()
-  await expect(rows).toHaveCount(total)
-  await expect(status).toHaveText(`Showing ${total} of ${total} artists`)
+  // 64 demo artists plus 120 more, all there without any paging.
+  await expect(rows).toHaveCount(184)
   await expect(panel.getByRole("button", { name: "Show more" })).toHaveCount(0)
-  await expect(panel.getByText("Zephyr Lane")).toBeVisible()
+  await expect(panel.getByText(/^Showing \d+ of/)).toHaveCount(0)
+  await expect(panel.getByText("Zephyr Lane")).toHaveCount(1)
+
+  // Rendered rows match the size skipped rows reserve, so the scrollbar is
+  // right from the start and nothing jumps while scrolling.
+  const rowHeight = await rows
+    .first()
+    .evaluate((el) => el.getBoundingClientRect().height)
+  expect(rowHeight).toBeCloseTo(72, 0)
+  const height = () =>
+    page.evaluate(() => document.documentElement.scrollHeight)
+  const before = await height()
+  const requests = await reads()
+  await page.evaluate(() =>
+    window.scrollTo(0, document.documentElement.scrollHeight)
+  )
+  await expect(
+    panel.getByRole("link", { name: /^Zephyr Lane/ })
+  ).toBeInViewport()
+  await page.waitForTimeout(500)
+  expect(Math.abs((await height()) - before)).toBeLessThanOrEqual(2)
+  // Scrolling asked for nothing more.
+  expect(await reads()).toBe(requests)
 
   // Explicit tabs still work.
   await page.goto("/library?tab=albums")
@@ -166,87 +207,72 @@ test("Library opens on Artists and loads more as you scroll", async ({
   )
 })
 
-test("Show more loads the next page by keyboard", async ({ page }) => {
-  await seed(page)
-  // No IntersectionObserver: only the button pages.
-  await page.addInitScript(() => {
-    delete (window as { IntersectionObserver?: unknown }).IntersectionObserver
-  })
-  await page.goto("/library")
-  const panel = page.getByRole("tabpanel", { name: "Artists" })
-  const more = panel.getByRole("button", { name: "Show more" })
-  await more.focus()
-  await page.keyboard.press("Enter")
-  await expect(panel.getByText(/^Showing (6\d) of \1 artists$/)).toBeVisible()
-  await expect(more).toHaveCount(0)
-  // Focus moves to the first artist the page added.
-  await expect(
-    panel.getByRole("list", { name: "Artists" }).getByRole("link").nth(50)
-  ).toBeFocused()
-})
-
-for (const theme of ["light", "dark"] as const) {
-  test(`${theme}: a failed page keeps the rows and retries only when asked`, async ({
-    page,
-  }, info) => {
-    await seed(page, theme)
-    await page.addInitScript(() => {
-      delete (window as { IntersectionObserver?: unknown }).IntersectionObserver
-    })
-    await page.goto("/library")
-    const panel = page.getByRole("tabpanel", { name: "Artists" })
-    const links = panel.getByRole("list", { name: "Artists" }).getByRole("link")
-    await expect(links).toHaveCount(50)
-    await breakArtists(page, true)
-    const more = panel.getByRole("button", { name: "Show more" })
-    await more.focus()
-    await page.keyboard.press("Enter")
-    await expect(panel.getByText("Couldn't load more artists")).toBeVisible()
-    await expect(links).toHaveCount(50)
-    // The same button, now Retry, still has focus.
-    const retry = panel.getByRole("button", { name: "Retry" })
-    await expect(retry).toBeFocused()
-    await retry.scrollIntoViewIfNeeded()
-    await page.screenshot({ path: info.outputPath("next-page-error.png") })
-    await breakArtists(page, false)
-    await page.keyboard.press("Enter")
-    await expect(links).toHaveCount(64)
-    await expect(panel.getByText("Couldn't load more artists")).toHaveCount(0)
-    await expect(links.nth(50)).toBeFocused()
-  })
-}
-
-test("after a failed page, scrolling doesn't retry in a loop", async ({
+test("artist pictures load lazily over fixed-size initials", async ({
   page,
 }) => {
   await seed(page)
-  const reads = await countDemoRequests(page)
   await page.goto("/library")
+  await expect(heading(page, "Library")).toBeVisible()
+  // Pushes the artists with covers well below the fold.
+  await addArtists(page, 120)
+  await page.reload()
   const panel = page.getByRole("tabpanel", { name: "Artists" })
-  const links = panel.getByRole("list", { name: "Artists" }).getByRole("link")
-  await expect(links).toHaveCount(50)
-  await breakArtists(page, true)
-  await panel.getByText(/^Showing 50 of/).scrollIntoViewIfNeeded()
-  await expect(panel.getByText("Couldn't load more artists")).toBeVisible()
-  const before = await reads()
-  // The sentinel is in view, but the observer is paused.
-  await page.mouse.wheel(0, 400)
-  await page.waitForTimeout(2_500)
-  expect(await reads()).toBe(before)
-  await expect(links).toHaveCount(50)
-  await breakArtists(page, false)
-  await panel.getByRole("button", { name: "Retry" }).click()
-  await expect(links).toHaveCount(64)
+  const tame = panel
+    .getByRole("listitem")
+    .filter({ has: page.getByRole("link", { name: /^Tame Impala/ }) })
+  const img = tame.locator("img")
+  await expect(img).toHaveAttribute("loading", "lazy")
+  await expect(img).toHaveAttribute("decoding", "async")
+  await expect(img).toHaveAttribute("alt", "")
+  // Initials hold the place; the picture hasn't been fetched yet.
+  await expect(tame.getByText("TI", { exact: true })).toHaveCount(1)
+  expect(await img.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(0)
+  const box = await tame
+    .locator('[data-slot="avatar"]')
+    .evaluate((el) => el.getBoundingClientRect().height)
+
+  await tame.scrollIntoViewIfNeeded()
+  await expect
+    .poll(() => img.evaluate((el: HTMLImageElement) => el.naturalWidth))
+    .toBeGreaterThan(0)
+  await expect(img).toHaveAttribute("data-state", "loaded")
+  expect(
+    await tame
+      .locator('[data-slot="avatar"]')
+      .evaluate((el) => el.getBoundingClientRect().height)
+  ).toBe(box)
 })
+
+for (const theme of ["light", "dark"] as const) {
+  test(`${theme}: a failed artists load shows Retry`, async ({
+    page,
+  }, info) => {
+    await seed(page, theme)
+    await page.goto("/library?tab=albums")
+    await expect(heading(page, "Library")).toBeVisible()
+    await breakArtists(page, true)
+    await page.getByRole("tab", { name: "Artists" }).click()
+    const panel = page.getByRole("tabpanel", { name: "Artists" })
+    await expect(panel.getByText("Couldn't load artists")).toBeVisible({
+      timeout: 10_000,
+    })
+    await page.screenshot({ path: info.outputPath("artists-error.png") })
+    await breakArtists(page, false)
+    await panel.getByRole("button", { name: "Retry" }).click()
+    await expect(
+      panel.getByRole("list", { name: "Artists" }).getByRole("listitem")
+    ).toHaveCount(64)
+    await expect(panel.getByText("Couldn't load artists")).toHaveCount(0)
+  })
+}
 
 test("filtering artists leaves the album listing alone", async ({ page }) => {
   await seed(page)
   const reads = await countDemoRequests(page)
   await page.goto("/library")
   const panel = page.getByRole("tabpanel", { name: "Artists" })
-  await expect(
-    panel.getByRole("list", { name: "Artists" }).getByRole("link")
-  ).toHaveCount(50)
+  const rows = panel.getByRole("list", { name: "Artists" }).getByRole("link")
+  await expect(rows).toHaveCount(64)
   // Any album listing request fails from here on.
   await page.evaluate(() => {
     const key = "musicbuddy.demo-library"
@@ -258,14 +284,13 @@ test("filtering artists leaves the album listing alone", async ({ page }) => {
   })
   const before = await reads()
   await page.getByRole("searchbox", { name: "Filter library" }).fill("static")
-  await expect(panel.getByText("Showing 2 of 2 artists")).toBeVisible()
+  await expect(rows).toHaveCount(2)
   await page.waitForTimeout(500)
-  // Only the artists page was asked for.
+  // Only the artists request was made.
   expect((await reads()) - before).toBe(1)
   await expect(page.getByText(/Couldn't load the library/)).toHaveCount(0)
   // The Albums tab does run its filtered listing, and shows its error.
   await page.getByRole("tab", { name: "Albums" }).click()
-  // After the query's own retries.
   await expect(page.getByText(/Couldn't load the library/)).toBeVisible({
     timeout: 15_000,
   })
@@ -279,7 +304,6 @@ test("the filter searches artists on the server", async ({ page }) => {
   await expect(
     panel.getByRole("list", { name: "Artists" }).getByRole("listitem")
   ).toHaveCount(2)
-  await expect(panel.getByText("Showing 2 of 2 artists")).toBeVisible()
   await page
     .getByRole("searchbox", { name: "Filter library" })
     .fill("nobody by this name")
@@ -477,7 +501,7 @@ for (const theme of ["light", "dark"] as const) {
     await expect(page.locator("html")).toHaveClass(new RegExp(theme))
     await expect(
       page.getByRole("tabpanel", { name: "Artists" }).getByRole("listitem")
-    ).toHaveCount(50)
+    ).toHaveCount(64)
     await noHorizontalOverflow(page)
     await page.screenshot({ path: info.outputPath("artists-tab.png") })
     await openArtist(page, "Tame Impala")

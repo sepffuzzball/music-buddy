@@ -144,8 +144,32 @@ something to review). Use the `Filter library` box to narrow artists, albums or
 wanted releases by title or artist; on `Artists` it searches the whole library
 on the server, not just the rows already loaded.
 
-- **Albums**: releases in Plex. Empty state: `Your library is empty`; with a
-  filter that matches nothing: `No matching albums`.
+The header no longer shows a loaded-item count. Above the active tab is a
+whole-library overview from `GET /api/library/summary`; it counts the whole
+library, never just the rows loaded so far. Each tab has its own numbers:
+
+- **Artists overview**: `artists`, `monitored` and `with albums in your library`.
+- **Albums overview**: `albums in your library`, `tracks` and `artists`, plus a
+  release-kind breakdown such as `120 albums · 14 EPs · 3 singles` when there
+  is more than one kind.
+- **Wanted overview**: `wanted releases`, `monitored artists`, `queued`,
+  `downloading` and `failed`; when there are upcoming releases it adds a line
+  such as `3 upcoming releases` linking to the calendar. `wanted releases`
+  matches the Wanted list; the status counts are independent buckets and can
+  add up to more than that total.
+- **Review overview**: `tracks to check`, the low-confidence import matches
+  (`review.open`); the Review tab badge also includes metadata drift and
+  duplicate counts for admins.
+
+If the counts can't load, the overview shows `Library counts aren't available
+right now.` instead of numbers.
+
+- **Albums**: releases in Plex. The list loads 100 albums at a time as you
+  scroll, with `Show more` and a count such as `Showing 100 of 150 albums`; if
+  a later page fails, the loaded rows stay and `Couldn't load more albums`
+  offers `Retry`. Album covers lazy-load as they scroll into view. Empty state:
+  `Your library is empty`; with a filter that matches nothing: `No matching
+  albums`.
 
 Album covers come from artwork already in your library: a cover file such as
 `cover.jpg` or `folder.jpg` (`front` or `album`, png/webp too, any case) in the
@@ -153,15 +177,17 @@ album folder, or the picture embedded in the audio files. MusicBuddy serves
 these itself and never modifies library artwork on import; remote artwork is
 fetched only for albums with no local artwork at all.
 - **Artists**: artists grouped from the library or added from TIDAL. The list
-  loads 50 artists at a time as you scroll, with a `Show more` button and a
-  count such as `Showing 50 of 64 artists`. If a page fails, use `Retry`. Each
-  row shows the artist's cover (or initials), owned album count, and `Monitor`
-  or `Monitored` (or a badge); opening an artist opens the artist page, and the
-  monitor dialog lets you change the policy and release types. The note below
-  says "Monitoring an artist adds their missing releases to `Wanted`." Empty
-  state: `No artists yet` ("Artists are grouped from your library after the
-  first import, or added from TIDAL."). A filter with no match shows `No
-  matching artists` ("Try another name, or search TIDAL for them.").
+  loads every matching artist in one request, with no paging, `Show more`
+  button or loaded count; if the request fails, `Couldn't load artists` offers
+  `Retry`. Row pictures lazy-load as they scroll into view over fixed-size
+  initials. Each row shows the artist's cover (or initials), owned album count,
+  and `Monitor` or `Monitored` (or a badge); opening an artist opens the artist
+  page, and the monitor dialog lets you change the policy and release types.
+  The note below says "Monitoring an artist adds their missing releases to
+  `Wanted`." Empty state: `No artists yet` ("Artists are grouped from your
+  library after the first import, or added from TIDAL."). A filter with no
+  match shows `No matching artists` ("Try another name, or search TIDAL for
+  them.").
 - **Wanted**: releases from monitored artists that are not in the library
   yet. Columns are `Release`, `Type`, `Year` and `Status`. Statuses include
   `Missing`, `Queued` and `Downloading`; a missing release that TIDAL has can

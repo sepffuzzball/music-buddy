@@ -1,23 +1,12 @@
 import { describe, expect, it } from "vitest"
 
-import {
-  ApiError,
-  createApiClient,
-  type ArtistListing,
-  type LibraryArtistSummary,
-  type Transport,
-} from "@/api"
+import { ApiError, createApiClient, type Transport } from "@/api"
 import {
   createLibraryTransport,
   UNLINKED_DEMO_ARTIST,
   type KeyValueStore,
   type LibrarySimState,
 } from "@/demo"
-import {
-  ARTISTS_PAGE_SIZE,
-  mergeArtistPages,
-  nextArtistsOffset,
-} from "@/hooks/use-library"
 
 function memoryStore(): KeyValueStore {
   const map = new Map<string, string>()
@@ -41,52 +30,6 @@ function patch(store: KeyValueStore, edit: (s: LibrarySimState) => void) {
   store.setItem("k", JSON.stringify(state))
 }
 
-const row = (id: number): LibraryArtistSummary => ({
-  id,
-  name: `Artist ${id}`,
-  tidal_id: null,
-  mbid: null,
-  monitored: false,
-  policy: "all",
-  release_types: ["album"],
-  albums: 0,
-  cover: null,
-})
-
-const page = (ids: number[], total: number): ArtistListing => ({
-  items: ids.map(row),
-  total,
-})
-
-describe("artist paging", () => {
-  it("asks for the next page until the total is in hand", () => {
-    const first = page([1, 2], 5)
-    expect(nextArtistsOffset([first], [0], 2)).toBe(2)
-    expect(nextArtistsOffset([first, page([3, 4], 5)], [0, 2], 2)).toBe(4)
-    expect(
-      nextArtistsOffset([first, page([3, 4], 5), page([5], 5)], [0, 2, 4], 2)
-    ).toBeUndefined()
-  })
-
-  it("stops on an empty page even when the total claims more", () => {
-    expect(
-      nextArtistsOffset([page([1, 2], 9), page([], 9)], [0, 2], 2)
-    ).toBeUndefined()
-    expect(nextArtistsOffset([], [])).toBeUndefined()
-  })
-
-  it("uses the Artists tab page size by default", () => {
-    expect(ARTISTS_PAGE_SIZE).toBe(50)
-    expect(nextArtistsOffset([page([1], 60)], [0])).toBe(50)
-  })
-
-  it("merges pages by id and never shows more than the total", () => {
-    const merged = mergeArtistPages([page([1, 2], 3), page([2, 3, 4], 3)])
-    expect(merged.items.map((a) => a.id)).toEqual([1, 2, 3, 4])
-    expect(merged.total).toBe(4)
-  })
-})
-
 describe("artist API client", () => {
   it("calls the artist endpoints", async () => {
     const calls: string[] = []
@@ -95,11 +38,17 @@ describe("artist API client", () => {
       return new Response(JSON.stringify({ items: [], total: 0 }))
     }
     const api = createApiClient(transport)
-    await api.artists({ q: "a&b", offset: 50, limit: 50 })
+    await api.artists({ q: "a&b" })
+    await api.artists({ q: "zep", limit: 8 })
+    await api.artists()
+    await api.librarySummary()
     await api.artist(7)
     await api.artistTidal(7)
     expect(calls).toEqual([
-      "GET /api/library/artists?q=a%26b&offset=50&limit=50",
+      "GET /api/library/artists?q=a%26b",
+      "GET /api/library/artists?q=zep&limit=8",
+      "GET /api/library/artists?",
+      "GET /api/library/summary",
       "GET /api/artists/7",
       "GET /api/artists/7/tidal",
     ])
@@ -107,19 +56,19 @@ describe("artist API client", () => {
 })
 
 describe("demo artist endpoints", () => {
-  it("pages 60+ artists by name with a total", async () => {
+  it("answers every artist by name without a limit", async () => {
     const { api } = sim()
-    const first = await api.artists({ offset: 0, limit: 50 })
-    expect(first.total).toBeGreaterThanOrEqual(60)
-    expect(first.items).toHaveLength(50)
-    const second = await api.artists({ offset: 50, limit: 50 })
-    expect(second.items).toHaveLength(first.total - 50)
-    const names = [...first.items, ...second.items].map((a) => a.name)
+    const all = await api.artists()
+    expect(all.total).toBeGreaterThanOrEqual(60)
+    expect(all.items).toHaveLength(all.total)
+    const names = all.items.map((a) => a.name)
     expect(names).toEqual([...names].sort((a, b) => a.localeCompare(b)))
     expect(new Set(names).size).toBe(names.length)
-    expect(
-      (await api.artists({ offset: first.total, limit: 50 })).items
-    ).toEqual([])
+    // A limit still pages (the global search asks for 8).
+    expect((await api.artists({ limit: 8 })).items).toHaveLength(8)
+    expect((await api.artists({ offset: all.total, limit: 50 })).items).toEqual(
+      []
+    )
   })
 
   it("filters by name on the server and counts owned albums", async () => {
@@ -233,5 +182,92 @@ describe("demo artist endpoints", () => {
   it("starts empty in the empty scenario", async () => {
     const { api } = sim("empty")
     expect(await api.artists()).toEqual({ items: [], total: 0 })
+  })
+})
+
+describe("demo library summary", () => {
+  const todayISO = () => {
+    const d = new Date()
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`
+  }
+
+  it("agrees with the listings it summarizes", async () => {
+    const { api } = sim()
+    const summary = await api.librarySummary()
+    const { items: artists } = await api.artists()
+    expect(summary.artists).toEqual({
+      total: artists.length,
+      monitored: artists.filter((a) => a.monitored).length,
+      in_library: artists.filter((a) => a.albums > 0).length,
+    })
+
+    const details = await Promise.all(artists.map((a) => api.artist(a.id)))
+    const owned = details.flatMap((d) => d.owned)
+    expect(summary.albums.owned).toBe(owned.length)
+    expect(summary.albums.tracks).toBe(owned.reduce((n, a) => n + a.tracks, 0))
+    expect(summary.albums.artists).toBe(summary.artists.in_library)
+    expect(
+      Object.values(summary.albums.by_kind).reduce((n, k) => n + k, 0)
+    ).toBe(owned.length)
+    expect(summary.upcoming.total).toBe(
+      details.reduce((n, d) => n + d.upcoming.length, 0)
+    )
+    for (const d of details) {
+      for (const r of d.upcoming)
+        expect(r.release_date! >= todayISO()).toBe(true)
+    }
+
+    const wanted = await api.wanted({ limit: 500 })
+    expect(summary.wanted.total).toBe(wanted.total)
+    expect(summary.wanted.artists).toBe(
+      new Set(wanted.items.map((w) => w.artist_id)).size
+    )
+    // Buckets count monitored artists' albums by status (not a split of
+    // total, so they aren't asserted to add up).
+    const monitoredIds = new Set(
+      artists.filter((a) => a.monitored).map((a) => a.id)
+    )
+    const albums = details
+      .filter((d) => monitoredIds.has(d.artist.id))
+      .flatMap((d) => d.missing)
+    const by = (...s: string[]) =>
+      albums.filter((a) => s.includes(a.status)).length
+    expect(summary.wanted.wanted).toBe(by("wanted", "missing"))
+    expect(summary.wanted.queued).toBe(by("queued"))
+    expect(summary.wanted.downloading).toBe(by("downloading"))
+    expect(summary.wanted.failed).toBe(by("failed"))
+
+    const library = await api.library({ limit: 500 })
+    expect(summary.review.open).toBe(library.review_total)
+    // The demo has something in every group, so the overview has content.
+    expect(summary.wanted.total).toBeGreaterThan(0)
+    expect(summary.upcoming.total).toBeGreaterThan(0)
+    expect(summary.review.open).toBeGreaterThan(0)
+  })
+
+  it("follows changes: a queued download moves to queued", async () => {
+    const { api } = sim()
+    const before = await api.librarySummary()
+    const [tame] = (await api.artists({ q: "tame impala" })).items
+    const lonerism = (await api.artist(tame!.id)).missing.find(
+      (a) => a.title === "Lonerism"
+    )!
+    await api.queueDownload(lonerism.tidal_id!)
+    const after = await api.librarySummary()
+    expect(after.wanted.queued).toBe(before.wanted.queued + 1)
+    expect(after.wanted.wanted).toBe(before.wanted.wanted - 1)
+  })
+
+  it("is all zeros in the empty scenario", async () => {
+    const { api } = sim("empty")
+    const summary = await api.librarySummary()
+    expect(summary.artists.total).toBe(0)
+    expect(summary.albums).toEqual({
+      owned: 0,
+      tracks: 0,
+      artists: 0,
+      by_kind: {},
+    })
+    expect(summary.review.open).toBe(0)
   })
 })

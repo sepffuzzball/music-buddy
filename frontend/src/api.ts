@@ -418,6 +418,36 @@ export interface ArtistListing {
   total: number
 }
 
+/** GET /api/library/summary: whole-library counts, not just loaded pages. */
+export interface LibrarySummary {
+  artists: { total: number; monitored: number; in_library: number }
+  albums: {
+    /** Albums in the library (not wanted). */
+    owned: number
+    tracks: number
+    /** Artists with at least one owned album. */
+    artists: number
+    /** Owned albums by kind; only kinds present (a missing key is 0). */
+    by_kind: Record<string, number>
+  }
+  wanted: {
+    /** Exactly the Wanted list; use this for the headline. */
+    total: number
+    /**
+     * Monitored artists' albums in each status. Counted independently of
+     * total, so they need not add up to it.
+     */
+    wanted: number
+    queued: number
+    downloading: number
+    failed: number
+    /** Monitored artists the wanted list comes from. */
+    artists: number
+  }
+  upcoming: { total: number }
+  review: { open: number }
+}
+
 /** A release the calendar expects from this artist. */
 export interface ArtistUpcoming {
   id: number
@@ -1054,16 +1084,18 @@ export function createApiClient(transport: Transport) {
           limit: String(limit),
         }).toString()}`
       ),
-    /** One page of library artists by name; limit is 1-100. */
-    artists: ({ q = "", offset = 0, limit = 50 }: LibraryQuery = {}) =>
+    /**
+     * Library artists by name. Without a limit the server answers every
+     * matching artist at once; with one (1-100), that page.
+     */
+    artists: ({ q = "", offset, limit }: LibraryQuery = {}) =>
       request<ArtistListing>(
         "GET",
-        `/api/library/artists?${new URLSearchParams({
-          q,
-          offset: String(offset),
-          limit: String(limit),
-        }).toString()}`
+        `/api/library/artists?${qs({ q, offset, limit })}`
       ),
+    /** Household-wide counts for the Library overview. */
+    librarySummary: () =>
+      request<LibrarySummary>("GET", "/api/library/summary"),
     artist: (id: number) => request<ArtistDetail>("GET", `/api/artists/${id}`),
     artistTidal: (id: number) =>
       request<ArtistTidal>("GET", `/api/artists/${id}/tidal`),

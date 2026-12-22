@@ -56,7 +56,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { MetadataReview } from "@/components/metadata-review"
 import { MonitorControl } from "@/components/monitor-dialog"
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
+import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import type { LibraryArtistSummary } from "@/api"
 import type { Album, ReviewItem } from "@/demo"
 import {
@@ -65,7 +65,8 @@ import {
   useIgnoreReview,
   useLibraryPages,
   useRecycleReview,
-  useArtistPages,
+  useArtists,
+  useLibrarySummary,
   useResolveReview,
   useReviewActionPending,
   useReviewFile,
@@ -75,6 +76,7 @@ import { useReviewCounts } from "@/hooks/use-review"
 import { initials } from "@/lib/format"
 import { libraryContent, parseMbid, policyLabel, yearOf } from "@/lib/library"
 import { releaseTypeLabel, wantedStatus } from "@/lib/monitoring"
+import { cn } from "@/lib/utils"
 
 export const libraryTabs = ["artists", "albums", "wanted", "review"] as const
 export type LibraryTab = (typeof libraryTabs)[number]
@@ -99,9 +101,11 @@ function GridSkeleton() {
 function AlbumsGrid({
   albums,
   filtered,
+  listRef,
 }: {
   albums: Album[]
   filtered: boolean
+  listRef?: React.Ref<HTMLUListElement>
 }) {
   const { openAlbum } = useAppUI()
   if (!albums.length) {
@@ -125,7 +129,7 @@ function AlbumsGrid({
     )
   }
   return (
-    <ul className={gridClass}>
+    <ul ref={listRef} className={gridClass} aria-label="Albums">
       {albums.map((album) => (
         <li key={album.id}>
           <button
@@ -154,7 +158,11 @@ function AlbumsGrid({
   )
 }
 
-/** Cover (or initials) for an artist row. */
+/**
+ * Cover (or initials) for an artist row. A plain lazy <img> over the
+ * initials, not AvatarImage (which preloads every picture at once): it only
+ * loads near the viewport and fades in, in a box whose size never changes.
+ */
 function ArtistAvatar({
   name,
   src,
@@ -164,13 +172,29 @@ function ArtistAvatar({
   src: string | null
   className?: string
 }) {
+  const [state, setState] = React.useState<"loading" | "loaded" | "failed">(
+    "loading"
+  )
   return (
     // Decorative: the row's link is named by the artist.
     <Avatar className={className} aria-hidden>
-      {src && <AvatarImage src={src} alt="" className="object-cover" />}
       <AvatarFallback className="bg-primary/12 text-xs font-semibold text-primary">
         {initials(name)}
       </AvatarFallback>
+      {src && state !== "failed" && (
+        <img
+          src={src}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          width={48}
+          height={48}
+          data-state={state}
+          onLoad={() => setState("loaded")}
+          onError={() => setState("failed")}
+          className="absolute inset-0 size-full rounded-full object-cover opacity-0 transition-opacity duration-200 data-[state=loaded]:opacity-100"
+        />
+      )}
     </Avatar>
   )
 }
@@ -178,7 +202,10 @@ function ArtistAvatar({
 function ArtistRow({ artist }: { artist: LibraryArtistSummary }) {
   const policy = artist.monitored ? policyLabel(artist.policy) : null
   return (
-    <li className="flex items-center gap-3 rounded-xl bg-card p-3 ring-1 ring-foreground/10 transition-colors has-[a:hover]:bg-muted/40">
+    // content-visibility skips layout and paint for rows far off screen, so
+    // thousands stay cheap; the intrinsic size (48px content + 24px padding,
+    // one 72px row) keeps the scrollbar true; "auto" remembers real sizes.
+    <li className="flex items-center gap-3 rounded-xl bg-card p-3 ring-1 ring-foreground/10 transition-colors [contain-intrinsic-size:auto_48px] [content-visibility:auto] has-[a:hover]:bg-muted/40">
       <Link
         to="/library/artists/$artistId"
         params={{ artistId: String(artist.id) }}
@@ -212,80 +239,37 @@ function ArtistRow({ artist }: { artist: LibraryArtistSummary }) {
   )
 }
 
-/**
- * Library > Artists: paged by name on the server. A sentinel near the end
- * loads the next page as it scrolls into view; "Show more" does the same
- * by keyboard and for anyone without IntersectionObserver.
- */
+/** Library > Artists: every matching artist, in one request. */
 function ArtistsTab({ q }: { q: string }) {
-  const pages = useArtistPages(q)
-  const sentinel = React.useRef<HTMLDivElement>(null)
-  const list = React.useRef<HTMLUListElement>(null)
-  /** Row to focus once a "Show more" page lands (keyboard stays in place). */
-  const focusRow = React.useRef<number | null>(null)
-  const {
-    hasNextPage,
-    isFetchingNextPage,
-    isFetchNextPageError,
-    fetchNextPage,
-  } = pages
-  const loaded = pages.data?.items.length ?? 0
+  const artists = useArtists(q)
 
-  React.useEffect(() => {
-    const node = sentinel.current
-    // Paused after a failed page until the user retries: no retry loop.
-    if (
-      !node ||
-      !hasNextPage ||
-      isFetchNextPageError ||
-      typeof IntersectionObserver === "undefined"
-    )
-      return
-    // Re-created after every page, so a sentinel still in view asks again;
-    // paging stops once a page comes back empty (see nextArtistsOffset).
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting) && !isFetchingNextPage) {
-          void fetchNextPage()
-        }
-      },
-      { rootMargin: "0px 0px 480px 0px" }
-    )
-    observer.observe(node)
-    return () => observer.disconnect()
-  }, [
-    hasNextPage,
-    isFetchingNextPage,
-    isFetchNextPageError,
-    fetchNextPage,
-    loaded,
-  ])
-
-  // After "Show more", focus moves to the first new artist.
-  React.useEffect(() => {
-    const index = focusRow.current
-    if (index === null || loaded <= index) return
-    focusRow.current = null
-    const links =
-      list.current?.querySelectorAll<HTMLAnchorElement>(":scope > li > a") ?? []
-    links[index]?.focus()
-  }, [loaded])
-
-  const showMore = () => {
-    if (isFetchingNextPage) return
-    focusRow.current = loaded
-    void fetchNextPage()
-  }
-
-  if (pages.isPending) return <GridSkeleton />
-  if (!pages.data) {
+  if (artists.isPending) return <GridSkeleton />
+  if (!artists.data) {
     return (
-      <p role="alert" className="text-sm text-destructive">
-        Couldn't load artists: {pages.error?.message}
-      </p>
+      <Alert variant="destructive" className="max-w-lg">
+        <CircleAlert />
+        <AlertTitle>Couldn't load artists</AlertTitle>
+        <AlertDescription>
+          <p>{errorMessage(artists.error)}</p>
+          <Button
+            variant="outline"
+            size="sm"
+            className="mt-1"
+            aria-disabled={artists.isFetching || undefined}
+            onClick={() => !artists.isFetching && void artists.refetch()}
+          >
+            {artists.isFetching ? (
+              <Spinner data-icon="inline-start" />
+            ) : (
+              <RotateCw data-icon="inline-start" />
+            )}
+            Retry
+          </Button>
+        </AlertDescription>
+      </Alert>
     )
   }
-  const { items, total } = pages.data
+  const { items } = artists.data
   if (!items.length) {
     return q ? (
       <EmptyState
@@ -306,7 +290,6 @@ function ArtistsTab({ q }: { q: string }) {
   return (
     <div className="flex flex-col gap-4">
       <ul
-        ref={list}
         className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3"
         aria-label="Artists"
       >
@@ -314,39 +297,6 @@ function ArtistsTab({ q }: { q: string }) {
           <ArtistRow key={artist.id} artist={artist} />
         ))}
       </ul>
-      <div ref={sentinel} aria-hidden />
-      <div className="flex flex-col items-center gap-2">
-        <p
-          className="text-xs text-muted-foreground tabular-nums"
-          aria-live="polite"
-        >
-          Showing {items.length} of {total} {total === 1 ? "artist" : "artists"}
-        </p>
-        {isFetchNextPageError && (
-          <Alert variant="destructive" className="max-w-md">
-            <CircleAlert />
-            <AlertTitle>Couldn't load more artists</AlertTitle>
-            <AlertDescription>
-              <p>{errorMessage(pages.error)}</p>
-            </AlertDescription>
-          </Alert>
-        )}
-        {hasNextPage && (
-          // aria-disabled, not disabled, so focus stays on it while loading.
-          <Button
-            variant="outline"
-            aria-disabled={isFetchingNextPage || undefined}
-            onClick={showMore}
-          >
-            {isFetchingNextPage ? (
-              <Spinner data-icon="inline-start" />
-            ) : (
-              isFetchNextPageError && <RotateCw data-icon="inline-start" />
-            )}
-            {isFetchNextPageError ? "Retry" : "Show more"}
-          </Button>
-        )}
-      </div>
       <p className="text-xs text-muted-foreground">
         Monitoring an artist adds their missing releases to{" "}
         <Link
@@ -359,6 +309,176 @@ function ArtistsTab({ q }: { q: string }) {
         .
       </p>
     </div>
+  )
+}
+
+/**
+ * Scroll-to-load for a paged list: a sentinel near the end fetches the next
+ * page as it comes into view. A failed page pauses it until the user
+ * retries (no retry loop). After "Show more" or Retry by hand, focus moves
+ * to the first new item, so keyboard users carry on where the list grew.
+ */
+function useScrollPaging({
+  hasMore,
+  fetching,
+  failed,
+  fetchNext,
+  loaded,
+  itemSelector,
+}: {
+  hasMore: boolean
+  fetching: boolean
+  failed: boolean
+  fetchNext: () => void
+  /** Items rendered so far. */
+  loaded: number
+  /** Focusable items, relative to the list element. */
+  itemSelector: string
+}) {
+  const sentinel = React.useRef<HTMLDivElement>(null)
+  const list = React.useRef<HTMLUListElement>(null)
+  const focusItem = React.useRef<number | null>(null)
+
+  React.useEffect(() => {
+    const node = sentinel.current
+    if (
+      !node ||
+      !hasMore ||
+      failed ||
+      fetching ||
+      typeof IntersectionObserver === "undefined"
+    )
+      return
+    // Re-created after every page, so a sentinel still in view asks again.
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) fetchNext()
+      },
+      { rootMargin: "0px 0px 600px 0px" }
+    )
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [hasMore, failed, fetching, fetchNext, loaded])
+
+  React.useEffect(() => {
+    const index = focusItem.current
+    if (index === null || loaded <= index) return
+    focusItem.current = null
+    list.current?.querySelectorAll<HTMLElement>(itemSelector)[index]?.focus()
+  }, [loaded, itemSelector])
+
+  const showMore = () => {
+    if (fetching) return
+    focusItem.current = loaded
+    fetchNext()
+  }
+  return { sentinel, list, showMore }
+}
+
+/** Under a scroll-loaded list: progress, a page error, Show more or Retry. */
+function PagingFooter({
+  shown,
+  total,
+  noun,
+  hasMore,
+  fetching,
+  error,
+  onMore,
+  sentinel,
+}: {
+  shown: number
+  total: number
+  noun: [one: string, many: string]
+  hasMore: boolean
+  fetching: boolean
+  error: Error | null
+  onMore: () => void
+  sentinel: React.RefObject<HTMLDivElement | null>
+}) {
+  return (
+    <>
+      <div ref={sentinel} aria-hidden />
+      <div className="flex flex-col items-center gap-2">
+        <p
+          className="text-xs text-muted-foreground tabular-nums"
+          aria-live="polite"
+        >
+          Showing {shown} of {total} {total === 1 ? noun[0] : noun[1]}
+        </p>
+        {error && (
+          <Alert variant="destructive" className="max-w-md">
+            <CircleAlert />
+            <AlertTitle>Couldn't load more {noun[1]}</AlertTitle>
+            <AlertDescription>
+              <p>{errorMessage(error)}</p>
+            </AlertDescription>
+          </Alert>
+        )}
+        {hasMore && (
+          // aria-disabled, not disabled, so focus stays on it while loading.
+          <Button
+            variant="outline"
+            aria-disabled={fetching || undefined}
+            onClick={onMore}
+          >
+            {fetching ? (
+              <Spinner data-icon="inline-start" />
+            ) : (
+              error && <RotateCw data-icon="inline-start" />
+            )}
+            {error ? "Retry" : "Show more"}
+          </Button>
+        )}
+      </div>
+    </>
+  )
+}
+
+/** Library > Albums: the library listing, loaded page by page on scroll. */
+function AlbumsTab({
+  pages,
+  albums,
+  shown,
+  filtered,
+}: {
+  pages: ReturnType<typeof useLibraryPages>
+  albums: Album[]
+  /** Listing rows loaded (owned and not), against the server's total. */
+  shown: number
+  filtered: boolean
+}) {
+  const hasMore = Boolean(pages.hasNextPage && pages.data?.moreAlbums)
+  const { fetchNextPage } = pages
+  const fetchNext = React.useCallback(
+    () => void fetchNextPage(),
+    [fetchNextPage]
+  )
+  const paging = useScrollPaging({
+    hasMore,
+    fetching: pages.isFetchingNextPage,
+    failed: pages.isFetchNextPageError,
+    fetchNext,
+    loaded: albums.length,
+    itemSelector: ":scope > li > button",
+  })
+  if (pages.isPending) return <GridSkeleton />
+  if (!pages.data) return <LibraryError error={pages.error} />
+  return (
+    <>
+      <AlbumsGrid albums={albums} filtered={filtered} listRef={paging.list} />
+      {shown > 0 && (
+        <PagingFooter
+          shown={shown}
+          total={pages.data.total}
+          noun={["album", "albums"]}
+          hasMore={hasMore}
+          fetching={pages.isFetchingNextPage}
+          error={pages.isFetchNextPageError ? pages.error : null}
+          onMore={paging.showMore}
+          sentinel={paging.sentinel}
+        />
+      )}
+    </>
   )
 }
 
@@ -769,30 +889,157 @@ function ReviewList({
   )
 }
 
-/** "Show more" under a paged tab; albums and review page independently. */
-function ShowMore({
-  shown,
-  total,
-  pages,
+const count = (n: number, one: string, many = `${one}s`) =>
+  `${n.toLocaleString()} ${n === 1 ? one : many}`
+
+const KIND_NAMES: Record<string, [string, string]> = {
+  album: ["album", "albums"],
+  ep: ["EP", "EPs"],
+  single: ["single", "singles"],
+  live: ["live album", "live albums"],
+  compilation: ["compilation", "compilations"],
+  remix: ["remix", "remixes"],
+}
+const KIND_ORDER = Object.keys(KIND_NAMES)
+
+/** "120 albums · 14 EPs · 3 singles", largest kinds in the usual order. */
+function kindBreakdown(byKind: Record<string, number>) {
+  return Object.entries(byKind)
+    .filter(([, n]) => n > 0)
+    .sort(([a], [b]) => {
+      const rank = (k: string) =>
+        KIND_ORDER.includes(k) ? KIND_ORDER.indexOf(k) : KIND_ORDER.length
+      return rank(a) - rank(b) || a.localeCompare(b)
+    })
+    .map(([kind, n]) => {
+      const [one, many] = KIND_NAMES[kind] ?? [
+        releaseTypeLabel(kind).toLowerCase(),
+        `${releaseTypeLabel(kind).toLowerCase()}s`,
+      ]
+      return count(n, one, many)
+    })
+    .join(" · ")
+}
+
+function Stat({
+  value,
+  label,
+  tone,
 }: {
-  shown: number
-  total: number
-  pages: ReturnType<typeof useLibraryPages>
+  value: number
+  label: React.ReactNode
+  tone?: "destructive"
 }) {
   return (
-    <div className="flex flex-col items-center gap-2">
-      <p className="text-xs text-muted-foreground tabular-nums">
-        Showing {shown} of {total}
-      </p>
-      <Button
-        variant="outline"
-        disabled={pages.isFetchingNextPage}
-        onClick={() => void pages.fetchNextPage()}
+    <div className="flex flex-col-reverse">
+      <dt
+        className={cn(
+          "text-xs text-muted-foreground",
+          tone === "destructive" && value > 0 && "text-destructive"
+        )}
       >
-        {pages.isFetchingNextPage && <Spinner data-icon="inline-start" />}
-        Show more
-      </Button>
+        {label}
+      </dt>
+      <dd
+        className={cn(
+          "text-xl leading-tight font-semibold tabular-nums",
+          tone === "destructive" && value > 0 && "text-destructive"
+        )}
+      >
+        {value.toLocaleString()}
+      </dd>
     </div>
+  )
+}
+
+/**
+ * Whole-library counts for the open tab, from GET /api/library/summary
+ * (never from the pages loaded so far). Hidden on error rather than wrong.
+ */
+function LibraryOverview({
+  tab,
+  summary,
+}: {
+  tab: LibraryTab
+  summary: ReturnType<typeof useLibrarySummary>
+}) {
+  const label = `${tab.charAt(0).toUpperCase()}${tab.slice(1)} overview`
+  if (summary.isPending) {
+    return (
+      <div className="flex gap-6" aria-hidden>
+        {Array.from({ length: 3 }, (_, i) => (
+          <div key={i} className="flex flex-col gap-1.5">
+            <Skeleton className="h-6 w-12" />
+            <Skeleton className="h-3 w-20" />
+          </div>
+        ))}
+      </div>
+    )
+  }
+  if (!summary.data) {
+    return (
+      <p className="text-xs text-muted-foreground">
+        Library counts aren't available right now.
+      </p>
+    )
+  }
+  const { artists, albums, wanted, upcoming, review } = summary.data
+  let stats: React.ReactNode
+  let note: React.ReactNode = null
+  if (tab === "artists") {
+    stats = (
+      <>
+        <Stat value={artists.total} label="artists" />
+        <Stat value={artists.monitored} label="monitored" />
+        <Stat value={artists.in_library} label="with albums in your library" />
+      </>
+    )
+  } else if (tab === "albums") {
+    stats = (
+      <>
+        <Stat value={albums.owned} label="albums in your library" />
+        <Stat value={albums.tracks} label="tracks" />
+        <Stat value={albums.artists} label="artists" />
+      </>
+    )
+    // Only worth a line when there is more than one kind.
+    note =
+      Object.values(albums.by_kind).filter((n) => n > 0).length > 1
+        ? kindBreakdown(albums.by_kind)
+        : null
+  } else if (tab === "wanted") {
+    stats = (
+      <>
+        <Stat value={wanted.total} label="wanted releases" />
+        <Stat value={wanted.artists} label="monitored artists" />
+        <Stat value={wanted.queued} label="queued" />
+        <Stat value={wanted.downloading} label="downloading" />
+        <Stat value={wanted.failed} label="failed" tone="destructive" />
+      </>
+    )
+    note =
+      upcoming.total > 0 ? (
+        <>
+          {count(upcoming.total, "upcoming release")} on the{" "}
+          <Link
+            to="/calendar"
+            className="text-primary underline-offset-4 hover:underline"
+          >
+            calendar
+          </Link>
+          .
+        </>
+      ) : null
+  } else {
+    stats = <Stat value={review.open} label="tracks to check" />
+    note =
+      "Tracks matched with low confidence during import; confirm or fix them so tags stay right."
+  }
+  return (
+    <section aria-label={label} className="flex flex-col gap-2">
+      <dl className="flex flex-wrap gap-x-8 gap-y-3">{stats}</dl>
+      {note && <p className="text-xs text-muted-foreground">{note}</p>}
+    </section>
   )
 }
 
@@ -812,40 +1059,32 @@ export function LibraryPage() {
   const tab = search.tab ?? "artists"
   const [filter, setFilter] = React.useState("")
   const q = useDebounced(filter.trim())
-  // Each tab runs only the query it filters: Artists pages artists, Albums
-  // and Review filter the library listing. The unfiltered listing still
-  // feeds the header and the Review badge everywhere.
-  const libraryQ = tab === "albums" || tab === "review" ? q : ""
-  const pages = useLibraryPages(libraryQ)
-  const artistPages = useArtistPages(q, tab === "artists")
+  const summary = useLibrarySummary()
+  // Each tab runs only what it shows: Artists asks for every matching
+  // artist; Albums and Review page the (filtered) library listing.
+  const listingTab = tab === "albums" || tab === "review"
+  const pages = useLibraryPages(q, listingTab)
+  const artists = useArtists(q, tab === "artists")
   const content = React.useMemo(() => libraryContent(pages.data), [pages.data])
-  const loading = pages.isPending
-  const owners = content.artists.filter((a) => a.albums > 0).length
   const filtering =
     tab === "artists"
-      ? artistPages.isFetching &&
-        !artistPages.isFetchingNextPage &&
-        !artistPages.isPending
-      : tab !== "wanted" &&
+      ? artists.isFetching && !artists.isPending
+      : listingTab &&
         pages.isFetching &&
         !pages.isFetchingNextPage &&
-        !loading
+        !pages.isPending
   const admin = useCurrentUser().role === "admin"
   // Members only see import matches; tag and duplicate review is admin only.
   const counts = useReviewCounts(admin)
   const reviewCount =
-    content.review.length +
+    (summary.data?.review.open ?? 0) +
     (counts.data ? counts.data.drift + counts.data.duplicate : 0)
 
   return (
     <>
       <PageHeader
         title="Library"
-        description={
-          content.library.length && !libraryQ
-            ? `${content.library.length} albums by ${owners} artists, shared by the household.`
-            : "Everything in your Plex music library, shared by the household."
-        }
+        description="Your Plex music library, shared by the household."
       >
         <LibraryActions />
       </PageHeader>
@@ -892,23 +1131,17 @@ export function LibraryPage() {
             )}
           </InputGroup>
         </div>
+        <LibraryOverview tab={tab} summary={summary} />
         <TabsContent value="artists">
           <ArtistsTab q={q} />
         </TabsContent>
         <TabsContent value="albums" className="flex flex-col gap-6">
-          <LibraryError error={pages.error} />
-          {loading ? (
-            <GridSkeleton />
-          ) : (
-            <AlbumsGrid albums={content.library} filtered={Boolean(libraryQ)} />
-          )}
-          {pages.hasNextPage && pages.data?.moreAlbums && (
-            <ShowMore
-              shown={content.all.length}
-              total={pages.data.total}
-              pages={pages}
-            />
-          )}
+          <AlbumsTab
+            pages={pages}
+            albums={content.library}
+            shown={content.all.length}
+            filtered={Boolean(q)}
+          />
         </TabsContent>
         <TabsContent value="wanted">
           <WantedTable q={q} />
@@ -927,9 +1160,9 @@ export function LibraryPage() {
                   <h2 id="review-imports" className="text-base font-semibold">
                     Import matches
                   </h2>
-                  {content.review.length > 0 && (
+                  {(summary.data?.review.open ?? 0) > 0 && (
                     <Badge variant="secondary" className="tabular-nums">
-                      {content.review.length}
+                      {summary.data!.review.open}
                       <span className="sr-only"> open</span>
                     </Badge>
                   )}
@@ -941,17 +1174,27 @@ export function LibraryPage() {
                 </p>
               </div>
             )}
-            {loading ? (
+            {pages.isPending ? (
               <GridSkeleton />
             ) : (
               <ReviewList review={content.review} admin={admin} />
             )}
             {pages.hasNextPage && pages.data?.moreReview && (
-              <ShowMore
-                shown={content.review.length}
-                total={pages.data.review_total}
-                pages={pages}
-              />
+              <div className="flex flex-col items-center gap-2">
+                <p className="text-xs text-muted-foreground tabular-nums">
+                  Showing {content.review.length} of {pages.data.review_total}
+                </p>
+                <Button
+                  variant="outline"
+                  disabled={pages.isFetchingNextPage}
+                  onClick={() => void pages.fetchNextPage()}
+                >
+                  {pages.isFetchingNextPage && (
+                    <Spinner data-icon="inline-start" />
+                  )}
+                  Show more
+                </Button>
+              </div>
             )}
           </section>
         </TabsContent>

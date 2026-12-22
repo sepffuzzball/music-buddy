@@ -28,6 +28,7 @@ import type {
   LibraryArtist,
   LibraryArtistSummary,
   LibraryListing,
+  LibrarySummary,
   Limits,
   LoginAccess,
   ProviderLimit,
@@ -1335,6 +1336,69 @@ function artistSummary(state: LibrarySimState, artist: LibraryArtist) {
   } satisfies LibraryArtistSummary
 }
 
+/**
+ * GET /api/library/summary, from the same rules as the listings: owned
+ * albums as on artist rows, the wanted list as GET /api/wanted, review as
+ * GET /api/library, upcoming as each artist page.
+ */
+export function librarySummary(state: LibrarySimState): LibrarySummary {
+  const owned = state.albums.filter((a) => !NOT_OWNED.has(a.status))
+  const by_kind: Record<string, number> = {}
+  for (const a of owned) {
+    const kind = a.kind.toLowerCase()
+    by_kind[kind] = (by_kind[kind] ?? 0) + 1
+  }
+  const monitored = new Set(
+    state.artists.filter((a) => a.monitored).map((a) => a.id)
+  )
+  const wanted = state.albums.filter((a) => onWantedList(a, monitored))
+  // Like the server: total is the Wanted list exactly, while each bucket
+  // counts monitored artists' albums in that status, so the buckets need
+  // not add up to total.
+  const bucket = (...statuses: string[]) =>
+    state.albums.filter(
+      (a) => statuses.includes(a.status) && monitored.has(a.artist_id)
+    ).length
+  const ownerIds = new Set(owned.map((a) => a.artist_id))
+  const today = dayISO(new Date())
+  return {
+    artists: {
+      total: state.artists.length,
+      monitored: monitored.size,
+      in_library: state.artists.filter((a) => ownerIds.has(a.id)).length,
+    },
+    albums: {
+      owned: owned.length,
+      tracks: owned.reduce((n, a) => n + a.tracks, 0),
+      artists: ownerIds.size,
+      by_kind,
+    },
+    wanted: {
+      total: wanted.length,
+      wanted: bucket("wanted", "missing"),
+      queued: bucket("queued"),
+      downloading: bucket("downloading"),
+      failed: bucket("failed"),
+      artists: new Set(wanted.map((a) => a.artist_id)).size,
+    },
+    upcoming: {
+      total: state.releases.filter(
+        (r) =>
+          r.date >= today && state.artists.some((a) => a.id === r.artist_id)
+      ).length,
+    },
+    review: { open: state.review.length },
+  }
+}
+
+/** Whether GET /api/wanted lists this album. */
+function onWantedList(a: LibraryAlbum, monitored: Set<number>) {
+  return (
+    ["queued", "downloading", "pending_approval"].includes(a.status) ||
+    (["wanted", "missing"].includes(a.status) && monitored.has(a.artist_id))
+  )
+}
+
 /** Album statuses that are not (yet) in the library. */
 const NOT_OWNED = new Set([
   "wanted",
@@ -2088,12 +2152,7 @@ function handleMonitoring(
       state.artists.filter((a) => a.monitored).map((a) => a.id)
     )
     const rows = state.albums
-      .filter(
-        (a) =>
-          ["queued", "downloading", "pending_approval"].includes(a.status) ||
-          (["wanted", "missing"].includes(a.status) &&
-            monitored.has(a.artist_id))
-      )
+      .filter((a) => onWantedList(a, monitored))
       .sort(
         (a, b) =>
           a.artist.localeCompare(b.artist) ||
@@ -2678,8 +2737,12 @@ function handleLibrary(
   if (route === "GET /api/library/artists") {
     const q = param("q").trim()
     const offset = Number(param("offset") || 0)
-    const limit = Number(param("limit") || 50)
-    if (!(Number.isInteger(limit) && limit >= 1 && limit <= 100)) {
+    // Without a limit: every matching artist, as the server does.
+    const limit = param("limit") === "" ? null : Number(param("limit"))
+    if (
+      limit !== null &&
+      !(Number.isInteger(limit) && limit >= 1 && limit <= 100)
+    ) {
       throw new SimError(422, "limit must be between 1 and 100")
     }
     if (!(Number.isInteger(offset) && offset >= 0)) {
@@ -2690,11 +2753,14 @@ function handleLibrary(
       .sort((a, b) => a.name.localeCompare(b.name) || a.id - b.id)
     const listing: ArtistListing = {
       items: rows
-        .slice(offset, offset + limit)
+        .slice(offset, limit === null ? undefined : offset + limit)
         .map((a) => artistSummary(state, a)),
       total: rows.length,
     }
     return { status: 200, body: listing }
+  }
+  if (route === "GET /api/library/summary") {
+    return { status: 200, body: librarySummary(state) }
   }
   if ((m = route.match(/^GET \/api\/artists\/(\d+)$/))) {
     const artist = state.artists.find((a) => a.id === Number(m![1]))

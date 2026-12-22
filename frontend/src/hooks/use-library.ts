@@ -17,7 +17,6 @@ import {
   reviewTotal,
   useSession,
   type ApiClient,
-  type ArtistListing,
   type JobAction,
   type LibraryListing,
   type MonitorPolicy,
@@ -203,14 +202,17 @@ export function useLibrarySnapshot() {
 }
 
 /** The Library page: filtered, paged with "Show more". */
-export function useLibraryPages(q: string) {
+export function useLibraryPages(q: string, enabled = true) {
   const { client, mode, userId } = useLibraryClient()
   const query = q.trim()
   return useInfiniteQuery({
+    enabled,
     queryKey: [...libraryKeys.library(mode, userId), "pages", query],
     queryFn: ({ pageParam }) =>
       client.library({ q: query, offset: pageParam, limit: LIBRARY_PAGE_SIZE }),
     initialPageParam: 0,
+    // One quick retry; after that the page offers Retry instead of looping.
+    retry: 1,
     // Albums and review page independently: keep going while either is short.
     getNextPageParam: (_last, pages, _param, params) =>
       nextLibraryOffset(pages, params),
@@ -219,51 +221,31 @@ export function useLibraryPages(q: string) {
   })
 }
 
-/** Artists per page on the Library's Artists tab. */
-export const ARTISTS_PAGE_SIZE = 50
-
 /**
- * The next offset for the Artists tab, or undefined once everything is in
- * hand. An empty page stops paging even if the total claims more, so a
- * server that shrinks under us never loops.
+ * Library > Artists: every matching artist in one request, filtered on the
+ * server, so the list (and its scrollbar) is complete from the start.
  */
-export function nextArtistsOffset(
-  pages: ArtistListing[],
-  pageParams: unknown[],
-  pageSize = ARTISTS_PAGE_SIZE
-): number | undefined {
-  const last = pages.at(-1)
-  if (!last || last.items.length === 0) return undefined
-  const loaded = pages.reduce((n, p) => n + p.items.length, 0)
-  if (loaded >= last.total) return undefined
-  return Number(pageParams.at(-1) ?? 0) + pageSize
-}
-
-/** The Artists tab pages merged (deduped by id) with the latest total. */
-export function mergeArtistPages(pages: ArtistListing[]) {
-  const items = [
-    ...new Map(pages.flatMap((p) => p.items).map((a) => [a.id, a])).values(),
-  ]
-  return { items, total: Math.max(pages.at(-1)?.total ?? 0, items.length) }
-}
-
-/** Library > Artists: by name, filtered on the server, paged on scroll. */
-export function useArtistPages(q: string, enabled = true) {
+export function useArtists(q: string, enabled = true) {
   const { client, mode, userId } = useLibraryClient()
   const query = q.trim()
-  return useInfiniteQuery({
-    enabled,
-    // One quick retry; after that the tab shows Retry instead of looping.
-    retry: 1,
+  return useQuery({
     // Under library, so monitor and download changes refresh it.
     queryKey: [...libraryKeys.library(mode, userId), "artists", query],
-    queryFn: ({ pageParam }) =>
-      client.artists({ q: query, offset: pageParam, limit: ARTISTS_PAGE_SIZE }),
-    initialPageParam: 0,
-    getNextPageParam: (_last, pages, _param, params) =>
-      nextArtistsOffset(pages, params),
+    queryFn: () => client.artists({ q: query }),
+    enabled,
+    retry: 1,
     placeholderData: keepPreviousData,
-    select: (data) => mergeArtistPages(data.pages),
+  })
+}
+
+/** Whole-library counts for the overview; refreshed by library mutations. */
+export function useLibrarySummary() {
+  const { client, mode, userId } = useLibraryClient()
+  return useQuery({
+    queryKey: [...libraryKeys.library(mode, userId), "summary"],
+    queryFn: client.librarySummary,
+    staleTime: 15_000,
+    retry: 1,
   })
 }
 

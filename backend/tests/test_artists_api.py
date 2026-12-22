@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from conftest import bootstrap_login, mutation_headers
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from musicbuddy.api import artists as artists_api
 from musicbuddy.core import settings_store
@@ -314,6 +314,88 @@ def test_library_artists_counts_cover_without_n_plus_one(
         "albums": 0,
         "cover": None,
     }
+
+
+def test_library_artists_without_limit_returns_all_with_fixed_query_count(
+    client: TestClient, app: Any
+) -> None:
+    _admin_login(client)
+    total_artists = 300
+    with app.state.session_factory() as db:
+        artists = [
+            Artist(name=f"Artist {index:03d}", extra={})
+            for index in range(total_artists)
+        ]
+        db.add_all(artists)
+        db.flush()
+        db.add_all(
+            [
+                Album(
+                    artist_id=artist.id,
+                    title=f"Album {index:03d}",
+                    kind="album",
+                    status="owned",
+                    cover=None,
+                    extra={},
+                )
+                for index, artist in enumerate(artists)
+            ]
+        )
+        db.commit()
+
+    response = client.get("/api/library/artists")
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["total"] == total_artists
+    assert len(payload["items"]) == total_artists
+    assert [item["name"] for item in payload["items"]] == [
+        f"Artist {index:03d}" for index in range(total_artists)
+    ]
+    assert all(item["albums"] == 1 for item in payload["items"])
+
+    offset_page = client.get("/api/library/artists", params={"offset": 250})
+    assert offset_page.status_code == 200, offset_page.text
+    offset_payload = offset_page.json()
+    assert offset_payload["total"] == total_artists
+    assert len(offset_payload["items"]) == 50
+    assert offset_payload["items"][0]["name"] == "Artist 250"
+
+    limited = client.get("/api/library/artists", params={"limit": 100})
+    assert limited.status_code == 200, limited.text
+    assert len(limited.json()["items"]) == 100
+    assert limited.json()["total"] == total_artists
+
+    assert client.get("/api/library/artists", params={"limit": 0}).status_code == 422
+    assert client.get("/api/library/artists", params={"limit": 101}).status_code == 422
+
+    with app.state.session_factory() as db:
+        bind = db.get_bind()
+
+    def count_queries(params: dict[str, Any] | None) -> list[str]:
+        statements: list[str] = []
+
+        def capture(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            _parameters: Any,
+            _context: Any,
+            _executemany: Any,
+        ) -> None:
+            statements.append(statement)
+
+        event.listen(bind, "before_cursor_execute", capture)
+        try:
+            counted = client.get("/api/library/artists", params=params)
+        finally:
+            event.remove(bind, "before_cursor_execute", capture)
+        assert counted.status_code == 200, counted.text
+        return statements
+
+    all_statements = count_queries(None)
+    one_statements = count_queries({"q": "Artist 000"})
+    assert len(all_statements) == len(one_statements)
+    assert len(all_statements) <= 10
 
 
 def test_artist_detail_sections_sorting_and_upcoming(
