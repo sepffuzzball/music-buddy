@@ -83,7 +83,9 @@ async def test_probes_answer_while_anyio_threadpool_is_occupied(
 
 
 async def test_readyz_times_out_to_503_when_database_check_hangs(
-    settings_factory: Any, monkeypatch: pytest.MonkeyPatch
+    settings_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from musicbuddy import main as main_module
 
@@ -96,17 +98,25 @@ async def test_readyz_times_out_to_503_when_database_check_hangs(
 
     monkeypatch.setattr(main_module, "check_ready", slow_ready)
     monkeypatch.setattr(main_module, "READINESS_CHECK_TIMEOUT_SECONDS", 0.05)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
-        transport=transport, base_url="http://test"
-    ) as client:
-        started = time.monotonic()
-        response = await client.get("/readyz")
-        elapsed = time.monotonic() - started
+    monkeypatch.setattr(main_module, "_READYZ_WARNING_TIMES", {})
+    with caplog.at_level("WARNING", logger="musicbuddy.main"):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            started = time.monotonic()
+            response = await client.get("/readyz")
+            elapsed = time.monotonic() - started
     assert response.status_code == 503
     assert response.json()["database"] is False
     assert response.json()["migrations"] is False
     assert elapsed < 0.25
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "musicbuddy.main"
+    ]
+    assert any("readiness check timed out" in message for message in messages)
 
 
 def test_source_for_advisory_lock_wait_is_bounded(
@@ -729,7 +739,7 @@ def test_readiness_engine_sets_connect_and_statement_timeouts(
     database_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from sqlalchemy import text
+    from sqlalchemy import event, text
 
     from musicbuddy.db import session as session_module
 
@@ -743,20 +753,79 @@ def test_readiness_engine_sets_connect_and_statement_timeouts(
     monkeypatch.setattr(session_module, "create_engine", capture_create_engine)
     engine = session_module.create_readiness_engine_from_url(database_url)
     try:
-        assert captured["connect_args"] == {
-            "connect_timeout": 2,
-            "options": "-c statement_timeout=2000",
-        }
-        with engine.connect() as conn:
-            setting = conn.execute(
-                text(
-                    "SELECT setting FROM pg_settings "
-                    "WHERE name = 'statement_timeout'"
-                )
-            ).scalar_one()
-        assert str(setting) == "2000"
+        connect_args = captured["connect_args"]
+        assert connect_args == {"connect_timeout": 2}
+        assert "options" not in connect_args
+        with engine.connect() as connection:
+            default_timeout = str(
+                connection.execute(text("SHOW statement_timeout")).scalar_one()
+            )
+        observed: list[str] = []
+
+        def record_timeout(
+            conn: Any,
+            cursor: Any,
+            statement: str,
+            parameters: Any,
+            context: Any,
+            executemany: bool,
+        ) -> None:
+            del cursor, parameters, context, executemany
+            if statement.strip().upper() == "SELECT 1":
+                with conn.connection.cursor() as probe:
+                    probe.execute("SHOW statement_timeout")
+                    row = probe.fetchone()
+                if row is not None:
+                    observed.append(str(row[0]))
+
+        event.listen(engine, "after_cursor_execute", record_timeout)
+        assert session_module.check_ready(engine) == (True, True)
+        assert observed == ["2s"]
+        with engine.connect() as connection:
+            after_timeout = str(
+                connection.execute(text("SHOW statement_timeout")).scalar_one()
+            )
+        assert after_timeout == default_timeout
     finally:
         engine.dispose()
+
+
+def test_check_ready_logs_throttled_warning_on_connection_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from musicbuddy.db import session as session_module
+
+    class BrokenEngine:
+        def connect(self) -> Any:
+            raise psycopg.OperationalError(
+                "connection failed password=top-secret"
+            )
+
+    monkeypatch.setattr(session_module, "_readiness_warning_times", {})
+    monkeypatch.setattr(session_module.time, "monotonic", lambda: 1000.0)
+    with caplog.at_level("WARNING", logger="musicbuddy.db.session"):
+        assert session_module.check_ready(BrokenEngine()) == (False, False)
+        assert session_module.check_ready(BrokenEngine()) == (False, False)
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "musicbuddy.db.session"
+    ]
+    assert len(messages) == 1
+    assert "OperationalError" in messages[0]
+    assert "top-secret" not in messages[0]
+    assert "password=***" in messages[0]
+
+    monkeypatch.setattr(session_module.time, "monotonic", lambda: 1061.0)
+    with caplog.at_level("WARNING", logger="musicbuddy.db.session"):
+        assert session_module.check_ready(BrokenEngine()) == (False, False)
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "musicbuddy.db.session"
+    ]
+    assert len(messages) == 2
 
 
 def test_tidal_deadline_caps_request_timeout_and_keeps_worker_path(

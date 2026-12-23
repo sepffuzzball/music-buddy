@@ -181,8 +181,10 @@ variable table and defaults.
   Otherwise it returns HTTP 503 with `status: "not ready"` and separate
   `database` and `migrations` booleans; a failed or timed-out check reports
   both false. In `DEMO_MODE` it reports ready without checking a database.
-  Keep the readiness probe's `timeoutSeconds` above 3 seconds (for example 5)
-  so the probe does not time out before the endpoint answers.
+  Readiness works through PgBouncer and other connection poolers (no startup
+  options are sent), and a failed check logs a warning explaining why it is
+  not ready. Keep the readiness probe's `timeoutSeconds` above 3 seconds (for
+  example 5) so the probe does not time out before the endpoint answers.
 - **`GET /metrics`**: Prometheus text format. If `METRICS_TOKEN` is set,
   require `Authorization: Bearer <token>`; a missing or wrong token returns
   401 with `WWW-Authenticate: Bearer`. A database failure does not fail the

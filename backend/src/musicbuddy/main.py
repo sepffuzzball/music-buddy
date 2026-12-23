@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import resource
 import threading
 import time
@@ -52,8 +53,23 @@ from musicbuddy.providers.plex import (
 )
 
 READINESS_CHECK_TIMEOUT_SECONDS = 3.0
+READYZ_WARNING_INTERVAL_SECONDS = 60.0
 _READINESS_EXECUTOR: ThreadPoolExecutor | None = None
 _READINESS_EXECUTOR_LOCK = threading.Lock()
+_READYZ_WARNING_TIMES: dict[str, float] = {}
+_READYZ_WARNING_LOCK = threading.Lock()
+
+logger = logging.getLogger(__name__)
+
+
+def _warn_readyz_once(key: str, message: str) -> None:
+    now = time.monotonic()
+    with _READYZ_WARNING_LOCK:
+        last = _READYZ_WARNING_TIMES.get(key)
+        if last is not None and now - last < READYZ_WARNING_INTERVAL_SECONDS:
+            return
+        _READYZ_WARNING_TIMES[key] = now
+    logger.warning(message)
 
 
 def _readiness_executor() -> ThreadPoolExecutor:
@@ -204,7 +220,14 @@ def create_app(
                 ),
                 timeout=READINESS_CHECK_TIMEOUT_SECONDS,
             )
-        except Exception:
+        except TimeoutError:
+            _warn_readyz_once("timeout", "readiness check timed out")
+            database_ok, migrations_ok = False, False
+        except Exception as exc:
+            _warn_readyz_once(
+                "error",
+                f"readiness check failed: {type(exc).__name__}",
+            )
             database_ok, migrations_ok = False, False
         if database_ok and migrations_ok:
             return JSONResponse({"status": "ready", "database": True, "migrations": True})

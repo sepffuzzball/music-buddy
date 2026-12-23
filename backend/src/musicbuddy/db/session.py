@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+import re
+import threading
+import time
 from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
@@ -19,6 +23,12 @@ from musicbuddy.db.models import AppState, User
 
 MIGRATION_LOCK_KEY = 727274  # Postgres advisory lock key for migrations.
 BOOTSTRAP_SEED_LOCK_KEY = 727275  # Postgres advisory lock key for bootstrap seeding.
+READINESS_STATEMENT_TIMEOUT_MS = 2000
+READINESS_WARNING_INTERVAL_SECONDS = 60.0
+
+logger = logging.getLogger(__name__)
+_readiness_warning_times: dict[str, float] = {}
+_readiness_warning_lock = threading.Lock()
 
 
 def to_sqlalchemy_url(database_url: str) -> str:
@@ -57,7 +67,6 @@ def create_readiness_engine_from_url(database_url: str) -> Engine:
         pool_timeout=2,
         connect_args={
             "connect_timeout": 2,
-            "options": "-c statement_timeout=2000",
         },
         future=True,
     )
@@ -114,16 +123,53 @@ def current_revision(engine: Engine) -> str | None:
         return _revision_on(connection)
 
 
+def _redact_password(message: str) -> str:
+    return re.sub(
+        r"(?i)\bpassword\s*=\s*(?:'[^']*'|\"[^\"]*\"|\S+)",
+        "password=***",
+        message,
+    )
+
+
+def _warn_readiness_once(key: str, message: str) -> None:
+    now = time.monotonic()
+    with _readiness_warning_lock:
+        last = _readiness_warning_times.get(key)
+        if last is not None and now - last < READINESS_WARNING_INTERVAL_SECONDS:
+            return
+        _readiness_warning_times[key] = now
+    logger.warning(message)
+
+
 def check_ready(engine: Engine) -> tuple[bool, bool]:
     """Return (database_ok, migrations_current) using one connection."""
     try:
         with engine.connect() as connection:
-            connection.execute(text("SELECT 1"))
-            current = _revision_on(connection)
+            with connection.begin():
+                connection.execute(
+                    text(
+                        "SELECT set_config('statement_timeout', :timeout, true)"
+                    ),
+                    {"timeout": str(READINESS_STATEMENT_TIMEOUT_MS)},
+                )
+                connection.execute(text("SELECT 1"))
+                current = _revision_on(connection)
         head = head_revision()
-        return True, current is not None and current == head
-    except Exception:
+    except Exception as exc:
+        message = _redact_password(str(exc))
+        _warn_readiness_once(
+            "database",
+            f"readiness database check failed: {type(exc).__name__}: {message}",
+        )
         return False, False
+    migrations_ok = current is not None and current == head
+    if not migrations_ok:
+        _warn_readiness_once(
+            "migrations",
+            "readiness migrations not current: "
+            f"current={current!r} head={head!r}",
+        )
+    return True, migrations_ok
 
 
 def seed_bootstrap_admin(session_factory: sessionmaker[Session], settings: Settings) -> None:
