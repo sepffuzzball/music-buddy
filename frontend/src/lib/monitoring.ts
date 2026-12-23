@@ -205,6 +205,47 @@ const TYPE_LABELS: Record<string, string> = {
 export const releaseTypeLabel = (kind: string) =>
   TYPE_LABELS[kind.toLowerCase()] ?? humanize(kind || "album")
 
+/** Singular and plural nouns for each release kind, for counts in text. */
+export const RELEASE_TYPE_NOUNS: Record<string, [one: string, many: string]> = {
+  album: ["album", "albums"],
+  ep: ["EP", "EPs"],
+  single: ["single", "singles"],
+  live: ["live album", "live albums"],
+  compilation: ["compilation", "compilations"],
+  remix: ["remix", "remixes"],
+}
+
+/** "3 EPs": a count with the kind's noun. */
+export function kindCount(kind: string, n: number) {
+  const [one, many] = RELEASE_TYPE_NOUNS[kind.toLowerCase()] ?? [
+    releaseTypeLabel(kind).toLowerCase(),
+    `${releaseTypeLabel(kind).toLowerCase()}s`,
+  ]
+  return `${n.toLocaleString()} ${n === 1 ? one : many}`
+}
+
+/**
+ * Releases grouped by kind, in the usual order (albums, EPs, singles, ...;
+ * unknown kinds last, by name), each group keeping the order given.
+ */
+export function groupByKind<T extends { kind: string }>(items: readonly T[]) {
+  const order = Object.keys(RELEASE_TYPE_NOUNS)
+  const rank = (k: string) =>
+    order.includes(k) ? order.indexOf(k) : order.length
+  const groups = new Map<string, T[]>()
+  for (const item of items) {
+    const kind = item.kind.toLowerCase()
+    groups.set(kind, [...(groups.get(kind) ?? []), item])
+  }
+  return [...groups]
+    .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
+    .map(([kind, rows]) => ({ kind, items: rows }))
+}
+
+/** "12 albums, 3 EPs". */
+export const kindCounts = (groups: { kind: string; items: unknown[] }[]) =>
+  groups.map((g) => kindCount(g.kind, g.items.length)).join(", ")
+
 export const POLICY_OPTIONS: {
   value: MonitorPolicy
   label: string

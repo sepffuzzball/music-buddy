@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from collections.abc import Iterator
 from types import SimpleNamespace
@@ -23,7 +24,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from musicbuddy.api import avatars as avatars_api
 from musicbuddy.api.avatars import (
+    AVATAR_CACHE_MAX_BYTES,
     AVATAR_CACHE_TTL_SECONDS,
     AVATAR_MAX_BYTES,
     AvatarError,
@@ -53,14 +56,14 @@ PUBLIC_IP = "93.184.216.34"
 
 
 def _resolver(*addresses: str) -> Any:
-    def resolve(host: str, port: int) -> list[str]:
+    async def resolve(host: str, port: int) -> list[str]:
         del host, port
         return list(addresses)
 
     return resolve
 
 
-def _public_resolver(host: str, port: int) -> list[str]:
+async def _public_resolver(host: str, port: int) -> list[str]:
     del host, port
     return [PUBLIC_IP]
 
@@ -462,6 +465,51 @@ def test_avatar_cache_evicts_oldest_and_is_bounded() -> None:
     asyncio.run(run())
 
 
+async def test_avatar_cache_evicts_by_byte_budget() -> None:
+    assert AVATAR_CACHE_MAX_BYTES == 32 * 1024 * 1024
+
+    async def serve(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200, content=b"x" * 10, headers={"content-type": "image/png"}
+        )
+
+    fetcher = AvatarFetcher(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(serve)),
+        resolver=_public_resolver,
+        cache_max_bytes=15,
+    )
+    await fetcher.get(1, THUMB)
+    await fetcher.get(2, THUMB)
+    assert fetcher.cache_size == 1
+    assert fetcher.cache_bytes == 10
+
+
+async def test_avatar_dns_lookup_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def slow_resolver(host: str, port: int) -> list[str]:
+        del host, port
+        await asyncio.sleep(5.0)
+        return [PUBLIC_IP]
+
+    async def serve(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200, content=TINY_PNG, headers={"content-type": "image/png"}
+        )
+
+    monkeypatch.setattr(avatars_api, "AVATAR_DNS_TIMEOUT_SECONDS", 0.05)
+    fetcher = AvatarFetcher(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(serve)),
+        resolver=slow_resolver,
+    )
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(AvatarError):
+        await fetcher.get(1, THUMB)
+    assert asyncio.get_running_loop().time() - started < 0.5
+
+
 async def test_avatar_fetcher_redirects_and_limits() -> None:
     methods: list[tuple[str, str, str]] = []
 
@@ -586,7 +634,7 @@ async def test_avatar_fetcher_validates_dns_on_every_redirect_hop() -> None:
             200, content=TINY_PNG, headers={"content-type": "image/png"}
         )
 
-    def resolve(host: str, port: int) -> list[str]:
+    async def resolve(host: str, port: int) -> list[str]:
         del port
         if host == "plex.tv":
             return [PUBLIC_IP]

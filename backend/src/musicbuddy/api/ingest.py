@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from email.parser import BytesParser
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -47,6 +48,27 @@ LB_AUTH_FAIL_WINDOW_SECONDS = 300
 LB_SUBMIT_RATE_LIMIT = 300
 LB_VALIDATE_RATE_LIMIT = 60
 LB_TOKEN_RATE_WINDOW_SECONDS = 300
+
+
+class _InvalidLbToken(Exception):
+    """Signals that a submit-listens request carried an unknown token."""
+
+
+def _session_factory(request: Request) -> Any:
+    factory = request.app.state.session_factory
+    if factory is None:
+        raise RuntimeError("Database is not configured")
+    return factory
+
+
+def _require_database(request: Request) -> None:
+    settings = request.app.state.settings
+    if settings.demo_mode:
+        raise HTTPException(
+            status_code=409, detail="Database is not available in demo mode"
+        )
+    if request.app.state.session_factory is None:
+        raise HTTPException(status_code=503, detail="Database is not configured")
 
 ACCOUNT_ZERO_WARNING_DAYS = 7
 
@@ -175,21 +197,31 @@ def _plex_event(event_name: str, payload: dict[str, Any]) -> PlexEvent:
     )
 
 
-@router.post("/hooks/plex/{secret}")
+@router.post("/hooks/plex/{secret}", dependencies=[Depends(_require_database)])
 async def plex_webhook(
     secret: str,
     request: Request,
-    db: Session = Depends(access.database),
 ) -> dict[str, Any]:
-    enforce_rate_limit(
-        request,
-        "plex_webhook",
-        max_attempts=PLEX_WEBHOOK_RATE_LIMIT,
-        window_seconds=PLEX_WEBHOOK_RATE_WINDOW_SECONDS,
-    )
-    link = db.scalar(select(Link).where(Link.key == PLEX_WEBHOOK_LINK_KEY))
-    if link is None or not hmac.compare_digest(link.secret, hash_token(secret)):
-        raise HTTPException(status_code=404, detail="Not found")
+    session_factory = _session_factory(request)
+
+    def check_link() -> None:
+        with session_factory() as session:
+            enforce_rate_limit(
+                request,
+                "plex_webhook",
+                max_attempts=PLEX_WEBHOOK_RATE_LIMIT,
+                window_seconds=PLEX_WEBHOOK_RATE_WINDOW_SECONDS,
+                db=session,
+            )
+            link = session.scalar(
+                select(Link).where(Link.key == PLEX_WEBHOOK_LINK_KEY)
+            )
+            if link is None or not hmac.compare_digest(
+                link.secret, hash_token(secret)
+            ):
+                raise HTTPException(status_code=404, detail="Not found")
+
+    await anyio.to_thread.run_sync(check_link)
 
     try:
         body = await _read_body(request, PLEX_WEBHOOK_BODY_LIMIT)
@@ -212,8 +244,13 @@ async def plex_webhook(
         return {}
 
     event = _plex_event(event_name, payload)
-    handle_plex_event(db, event)
-    db.commit()
+
+    def store_event() -> None:
+        with session_factory() as session:
+            handle_plex_event(session, event)
+            session.commit()
+
+    await anyio.to_thread.run_sync(store_event)
     return {}
 
 
@@ -599,52 +636,65 @@ def validate_token(
     )
 
 
-@router.post("/1/submit-listens")
+@router.post("/1/submit-listens", dependencies=[Depends(_require_database)])
 async def submit_listens(
     request: Request,
-    db: Session = Depends(access.database),
 ) -> Response:
-    _lock_lb_failed_auth(request, db)
-    limited = _enforce_lb_rate_limit(
-        request,
-        "lb_failed_auth",
-        max_attempts=LB_AUTH_FAIL_RATE_LIMIT,
-        window_seconds=LB_AUTH_FAIL_WINDOW_SECONDS,
-        client_scoped=True,
-        increment=False,
-        db=db,
-    )
-    if limited is not None:
-        db.commit()
-        return limited
-    token = _lb_token(request, allow_query=False)
-    if token:
-        limited = _enforce_lb_rate_limit(
-            request,
-            f"lb_submit:{hash_token(token)}",
-            max_attempts=LB_SUBMIT_RATE_LIMIT,
-            window_seconds=LB_TOKEN_RATE_WINDOW_SECONDS,
-            client_scoped=False,
-            db=db,
-        )
-        if limited is not None:
-            db.commit()
-            return limited
-    user = _lb_user(db, token)
-    if user is None:
-        limited = _enforce_lb_rate_limit(
-            request,
-            "lb_failed_auth",
-            max_attempts=LB_AUTH_FAIL_RATE_LIMIT,
-            window_seconds=LB_AUTH_FAIL_WINDOW_SECONDS,
-            client_scoped=True,
-            db=db,
-        )
-        db.commit()
-        if limited is not None:
-            return limited
+    session_factory = _session_factory(request)
+
+    def prepare_submit() -> tuple[Response | None, int | None]:
+        with session_factory() as session:
+            _lock_lb_failed_auth(request, session)
+            limited = _enforce_lb_rate_limit(
+                request,
+                "lb_failed_auth",
+                max_attempts=LB_AUTH_FAIL_RATE_LIMIT,
+                window_seconds=LB_AUTH_FAIL_WINDOW_SECONDS,
+                client_scoped=True,
+                increment=False,
+                db=session,
+            )
+            if limited is not None:
+                session.commit()
+                return limited, None
+            token = _lb_token(request, allow_query=False)
+            if token:
+                limited = _enforce_lb_rate_limit(
+                    request,
+                    f"lb_submit:{hash_token(token)}",
+                    max_attempts=LB_SUBMIT_RATE_LIMIT,
+                    window_seconds=LB_TOKEN_RATE_WINDOW_SECONDS,
+                    client_scoped=False,
+                    db=session,
+                )
+                if limited is not None:
+                    session.commit()
+                    return limited, None
+            user = _lb_user(session, token)
+            if user is None:
+                limited = _enforce_lb_rate_limit(
+                    request,
+                    "lb_failed_auth",
+                    max_attempts=LB_AUTH_FAIL_RATE_LIMIT,
+                    window_seconds=LB_AUTH_FAIL_WINDOW_SECONDS,
+                    client_scoped=True,
+                    db=session,
+                )
+                session.commit()
+                if limited is not None:
+                    return limited, None
+                raise _InvalidLbToken
+            user_id = int(user.id)
+            session.commit()
+            return None, user_id
+
+    try:
+        limited, user_id = await anyio.to_thread.run_sync(prepare_submit)
+    except _InvalidLbToken:
         return _lb_error(401, "Invalid token")
-    db.commit()
+    if limited is not None:
+        return limited
+    assert user_id is not None
 
     try:
         body = await _read_body(request, LB_BODY_BYTES_LIMIT)
@@ -678,17 +728,22 @@ async def submit_listens(
         if len(encoded) > LB_LISTEN_BYTES_LIMIT:
             return _lb_error(400, "Listen too large")
 
+    def store_listens() -> None:
+        with session_factory() as session:
+            parsed = [_parse_lb_listen(item, listen_type) for item in listens_raw]
+            if listen_type == "playing_now":
+                _upsert_lb_now_playing(session, user_id, parsed[0])
+            else:
+                inputs = [
+                    _lb_listen_input(user_id, listen, listen_type=listen_type)
+                    for listen in parsed
+                ]
+                for listen_input in inputs:
+                    record_listen(session, listen_input)
+            session.commit()
+
     try:
-        parsed = [_parse_lb_listen(item, listen_type) for item in listens_raw]
-        if listen_type == "playing_now":
-            _upsert_lb_now_playing(db, user.id, parsed[0])
-        else:
-            inputs = [
-                _lb_listen_input(user.id, listen, listen_type=listen_type)
-                for listen in parsed
-            ]
-            for listen_input in inputs:
-                record_listen(db, listen_input)
+        await anyio.to_thread.run_sync(store_listens)
     except ValueError as exc:
         return _lb_error(400, str(exc))
 

@@ -7,6 +7,7 @@ hours).
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from collections.abc import Callable
@@ -15,9 +16,10 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from musicbuddy.core import settings_store
@@ -58,6 +60,14 @@ def _as_utc_optional(value: datetime | None) -> datetime | None:
     return _as_utc(value)
 
 
+def _is_bucket_timeout_error(exc: DBAPIError) -> bool:
+    original = getattr(exc, "orig", None)
+    for attribute in ("sqlstate", "pgcode"):
+        if getattr(original, attribute, None) in ("55P03", "57014"):
+            return True
+    return False
+
+
 def acquire(
     engine: Engine,
     host: str,
@@ -66,6 +76,8 @@ def acquire(
     burst: int,
     sleep: Callable[[float], None] = time.sleep,
     now: Callable[[], datetime] | None = None,
+    max_wait: float | None = None,
+    blocked_provider: str = TIDAL_PROVIDER,
 ) -> None:
     """Consume one token from the persisted per-host bucket (RATE-01).
 
@@ -73,45 +85,73 @@ def acquire(
     transaction that refills and consumes it, so every pod sharing the database
     observes the same limits.  Time is sampled with PostgreSQL ``clock_timestamp()``
     after the row lock; when no token is available the lock is released before
-    sleeping, then the bucket is retried.
+    sleeping, then the bucket is retried.  When ``max_wait`` is set and the next
+    wait exceeds it, raises ``ProviderBlocked`` instead of sleeping.
     """
     engine = _normalize_engine(engine)
     if rate <= 0 or burst < 1:
         return
     min_current: datetime | None = None
+    waited = 0.0
     while True:
-        with engine.begin() as conn:
-            if now is None:
-                seed_time = _as_utc(conn.execute(select(func.clock_timestamp())).scalar_one())
-            else:
-                seed_time = _as_utc(now())
-            conn.execute(
-                pg_insert(RateBucket)
-                .values(host=host, tokens=float(burst), updated_at=seed_time)
-                .on_conflict_do_nothing(index_elements=[RateBucket.host])
-            )
-            row = conn.execute(
-                select(RateBucket).where(RateBucket.host == host).with_for_update()
-            ).mappings().one()
-            if now is None:
-                sampled = _as_utc(conn.execute(select(func.clock_timestamp())).scalar_one())
-            else:
-                sampled = _as_utc(now())
-            current = sampled if min_current is None else max(sampled, min_current)
-            updated_at = _as_utc(row["updated_at"])
-            elapsed = max(0.0, (current - updated_at).total_seconds())
-            tokens = min(float(burst), float(row["tokens"]) + elapsed * rate)
-            if tokens >= 1.0:
-                new_updated_at = max(updated_at, sampled)
+        remaining = None if max_wait is None else max(0.0, max_wait - waited)
+        try:
+            with engine.begin() as conn:
+                if remaining is not None:
+                    timeout_ms = max(1, math.ceil(max(remaining, 0.001) * 1000))
+                    conn.execute(
+                        text(
+                            "SELECT set_config('statement_timeout', :statement, true), "
+                            "set_config('lock_timeout', :lock, true)"
+                        ),
+                        {
+                            "statement": f"{timeout_ms}ms",
+                            "lock": f"{timeout_ms}ms",
+                        },
+                    )
+                if now is None:
+                    seed_time = _as_utc(conn.execute(select(func.clock_timestamp())).scalar_one())
+                else:
+                    seed_time = _as_utc(now())
                 conn.execute(
-                    update(RateBucket)
-                    .where(RateBucket.host == host)
-                    .values(tokens=tokens - 1.0, updated_at=new_updated_at)
+                    pg_insert(RateBucket)
+                    .values(host=host, tokens=float(burst), updated_at=seed_time)
+                    .on_conflict_do_nothing(index_elements=[RateBucket.host])
                 )
-                return
-            wait = (1.0 - tokens) / rate
-            wait += max(0.0, (updated_at - current).total_seconds())
+                row = conn.execute(
+                    select(RateBucket).where(RateBucket.host == host).with_for_update()
+                ).mappings().one()
+                if now is None:
+                    sampled = _as_utc(conn.execute(select(func.clock_timestamp())).scalar_one())
+                else:
+                    sampled = _as_utc(now())
+                current = sampled if min_current is None else max(sampled, min_current)
+                updated_at = _as_utc(row["updated_at"])
+                elapsed = max(0.0, (current - updated_at).total_seconds())
+                tokens = min(float(burst), float(row["tokens"]) + elapsed * rate)
+                if tokens >= 1.0:
+                    new_updated_at = max(updated_at, sampled)
+                    conn.execute(
+                        update(RateBucket)
+                        .where(RateBucket.host == host)
+                        .values(tokens=tokens - 1.0, updated_at=new_updated_at)
+                    )
+                    return
+                wait = (1.0 - tokens) / rate
+                wait += max(0.0, (updated_at - current).total_seconds())
+                if max_wait is not None and waited + wait > max_wait:
+                    until = current + timedelta(seconds=wait)
+                    raise ProviderBlocked(blocked_provider, until)
+        except DBAPIError as exc:
+            if max_wait is not None and _is_bucket_timeout_error(exc):
+                clock_now = _as_utc(now()) if now is not None else utcnow()
+                until = clock_now + timedelta(
+                    seconds=max(max_wait - waited, 0.0)
+                )
+                raise ProviderBlocked(blocked_provider, until) from None
+            raise
         sleep(wait)
+        waited += wait
         min_current = current + timedelta(seconds=wait)
 
 

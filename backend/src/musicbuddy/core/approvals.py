@@ -194,6 +194,8 @@ def request_activation(
     user: User,
     artist: Artist,
     pending_details: dict[str, Any] | None = None,
+    *,
+    queue_sync: bool = True,
 ) -> tuple[str, int]:
     """Monitor an artist now or queue a pending approval for a member."""
     db.flush()
@@ -207,7 +209,8 @@ def request_activation(
         if not bool(artist.monitored):
             artist.monitored = True
             _set_monitored_at(artist, utcnow())
-        _queue_sync(db, int(user.id), artist_id)
+        if queue_sync:
+            _queue_sync(db, int(user.id), artist_id)
         db.flush()
         return ("monitored", artist_id)
 
@@ -221,7 +224,8 @@ def request_activation(
     quota.reserve_activation(db, user, artist_id)
     artist.monitored = True
     _set_monitored_at(artist, utcnow())
-    _queue_sync(db, int(user.id), artist_id)
+    if queue_sync:
+        _queue_sync(db, int(user.id), artist_id)
     db.flush()
     return ("monitored", artist_id)
 

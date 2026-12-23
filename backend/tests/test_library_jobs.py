@@ -38,6 +38,7 @@ from musicbuddy.db.music import (
     Artist,
     Job,
     JobRun,
+    Link,
     Release,
     SchedulerRun,
     Track,
@@ -49,10 +50,11 @@ from musicbuddy.db.session import (
     make_session_factory,
     run_migrations,
 )
-from musicbuddy.jobs import control, dispatch, library
+from musicbuddy.jobs import control, dispatch, library, resync
 from musicbuddy.jobs.control import JobStopped, ShutdownRequested
 from musicbuddy.providers.musicbrainz import FakeMusicBrainzProvider, MusicBrainzClient
 from musicbuddy.providers.plex.library import PlexApiLibraryProvider
+from musicbuddy.providers.tidal import DOWNLOAD_LINK_KEY
 from musicbuddy.providers.tidal.fake import FakeSourceProvider
 
 # A 108-byte silent stereo FLAC fixture with no padding block.
@@ -5476,8 +5478,14 @@ def _queue_download_job(
     tidal_id: str,
     *,
     user_id: int | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> int:
-    job_id = create_job(factory, "download", {"tidal_id": tidal_id})
+    job_id = create_job(
+        factory,
+        "download",
+        {"tidal_id": tidal_id},
+        extra=extra,
+    )
     with factory() as db:
         job = db.get(Job, job_id)
         assert job is not None
@@ -7152,3 +7160,598 @@ def test_replace_marker_is_not_treated_as_audio(tmp_path: Path) -> None:
         "01 - Song.flac"
     ]
     assert sidecar_index == {"": []}
+
+
+def test_download_publish_deferred_during_resync_cleanup(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    album = two_track_album(album_id="5301")
+    _source, _processed, published = install_download_doubles(monkeypatch, album)
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(tmp_path / "library"),
+        staging_path=str(tmp_path / "staging"),
+        downloads_enabled=True,
+    )
+    with migrated_factory(fresh_db_url) as factory:
+        with factory() as db:
+            artist = Artist(
+                name="Pacing Artist",
+                tidal_id="7001",
+                monitored=True,
+                policy="all",
+                release_types=["album"],
+                extra={},
+            )
+            db.add(artist)
+            db.flush()
+            db.add(
+                Job(
+                    kind="artist_resync",
+                    status="running",
+                    priority=10,
+                    payload={"artist_id": int(artist.id)},
+                    extra={"stage": "cleanup", "manifest": {}, "done_album_ids": []},
+                    claim_token="cleanup-claim",
+                )
+            )
+            db.commit()
+        job_id = _queue_download_job(factory, "5301")
+        before = utcnow()
+        assert dispatch.run_next(settings) is True
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None
+            assert job.status == "queued"
+            assert job.attempts == 0
+            assert job.claim_token is None
+            assert job.next_run is not None
+            assert job.next_run > before + timedelta(minutes=4)
+            assert db.scalars(select(Album)).all() == []
+    assert published == []
+
+
+def test_download_publish_enqueues_listen_match_in_publish_transaction(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    album = two_track_album(album_id="5321")
+    install_download_doubles(monkeypatch, album)
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(tmp_path / "library"),
+        staging_path=str(tmp_path / "staging"),
+        downloads_enabled=True,
+    )
+    with migrated_factory(fresh_db_url) as factory:
+        job_id = _queue_download_job(factory, "5321")
+        assert dispatch.run_next(settings) is True
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None and job.status == "done", (job.error, job.extra)
+            matches = db.scalars(
+                select(Job).where(Job.kind == "listen_match")
+            ).all()
+            assert len(matches) == 1
+            assert matches[0].payload == {
+                "trigger": "download",
+                "job_id": job_id,
+            }
+
+
+def test_download_publish_rolls_back_listen_match_with_publish_commit(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    album = two_track_album(album_id="5331")
+    install_download_doubles(monkeypatch, album)
+    original_enqueue = library.enqueue
+
+    def failing_enqueue(
+        db: Session,
+        kind: str,
+        owner_id: int | None,
+        payload: dict[str, Any],
+        *,
+        priority: int = 0,
+    ) -> Any:
+        if kind == "listen_match":
+            raise RuntimeError("listen enqueue boom")
+        return original_enqueue(
+            db, kind, owner_id, payload, priority=priority
+        )
+
+    monkeypatch.setattr(library, "enqueue", failing_enqueue)
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(tmp_path / "library"),
+        staging_path=str(tmp_path / "staging"),
+        downloads_enabled=True,
+    )
+    with migrated_factory(fresh_db_url) as factory:
+        job_id = _queue_download_job(factory, "5331")
+        assert dispatch.run_next(settings) is True
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None
+            assert job.status == "queued"
+            assert "listen enqueue boom" in (job.error or "")
+            assert db.scalars(select(Album)).all() == []
+            matches = db.scalars(
+                select(Job).where(Job.kind == "listen_match")
+            ).all()
+            assert matches == []
+
+
+def test_download_published_recovery_enqueues_listen_match(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    album = two_track_album(album_id="5341")
+    install_download_doubles(monkeypatch, album)
+
+    class FlakyPlex:
+        def __init__(self) -> None:
+            self.fail_first = True
+
+        def scan_album(self, path: Path) -> None:
+            del path
+
+        def confirm_album(
+            self, path: Path, *, title: str, artist: str | None = None
+        ) -> bool:
+            del path, title, artist
+            if self.fail_first:
+                self.fail_first = False
+                return False
+            return True
+
+    plex = FlakyPlex()
+    monkeypatch.setattr(
+        library, "plex_library_provider_for", lambda settings: plex
+    )
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(tmp_path / "library"),
+        staging_path=str(tmp_path / "staging"),
+        downloads_enabled=True,
+    )
+    with migrated_factory(fresh_db_url) as factory:
+        job_id = _queue_download_job(factory, "5341")
+        assert dispatch.run_next(settings) is True
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None
+            assert job.status == "queued"
+            assert job.extra.get("phase") == "published"
+            matches = db.scalars(
+                select(Job).where(Job.kind == "listen_match")
+            ).all()
+            assert len(matches) == 1
+            assert matches[0].payload == {
+                "trigger": "download",
+                "job_id": job_id,
+            }
+            for match in matches:
+                db.delete(match)
+            job.next_run = utcnow()
+            db.commit()
+        assert dispatch.run_next(settings) is True
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None and job.status == "done", (job.error, job.extra)
+            matches = db.scalars(
+                select(Job).where(Job.kind == "listen_match")
+            ).all()
+            assert len(matches) == 1
+            assert matches[0].payload == {
+                "trigger": "download",
+                "job_id": job_id,
+            }
+
+
+def test_resync_download_publish_fails_when_destination_folder_is_non_empty(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    album = two_track_album(album_id="5352")
+    _source, _processed, published = install_download_doubles(monkeypatch, album)
+    library_root = tmp_path / "library"
+    destination = library_root / "Pacing Artist" / "Pacing Album (2022)"
+    destination.mkdir(parents=True)
+    (destination / "existing.txt").write_text("keep", encoding="utf-8")
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(tmp_path / "staging"),
+        downloads_enabled=True,
+    )
+    with migrated_factory(fresh_db_url) as factory:
+        job_id = _queue_download_job(
+            factory, "5352", extra={"resync_job_id": 99}
+        )
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None
+            job.attempts = dispatch.MAX_ATTEMPTS - 1
+            db.commit()
+        assert dispatch.run_next(settings) is True
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None
+            assert job.status == "failed"
+            assert "Destination folder already has files; not replacing" in (
+                job.error or ""
+            )
+    assert published == []
+    assert (destination / "existing.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_resync_cleanup_and_download_queued_mid_cleanup_both_complete(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    album = two_track_album(album_id="5351")
+    _source, _processed, published = install_download_doubles(monkeypatch, album)
+    resync_source = FakeSourceProvider(
+        artists=[{"id": "7001", "name": "Pacing Artist"}],
+        albums=[album],
+    )
+
+    class _NoScan:
+        def scan_album(self, path: Path) -> None:
+            del path
+
+    monkeypatch.setattr(
+        resync, "library_provider_for", lambda settings_arg: _NoScan()
+    )
+    monkeypatch.setattr(
+        resync,
+        "source_for",
+        lambda db, settings_arg, max_wait=None: resync_source,
+    )
+    library_root = tmp_path / "library"
+    library_root.mkdir()
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(library_root),
+        staging_path=str(tmp_path / "staging"),
+        downloads_enabled=True,
+    )
+    track_relative = "Pacing Artist/Pacing Album (2022)/01 - First Song.flac"
+    track_path = library_root / track_relative
+    track_path.parent.mkdir(parents=True, exist_ok=True)
+    track_path.write_bytes(TINY_FLAC)
+    with migrated_factory(fresh_db_url) as factory:
+        with factory() as db:
+            artist = Artist(
+                name="Pacing Artist",
+                tidal_id="7001",
+                monitored=True,
+                policy="all",
+                release_types=["album"],
+                extra={},
+            )
+            db.add(artist)
+            db.flush()
+            db.add(Link(key=DOWNLOAD_LINK_KEY, secret="secret", extra={}))
+            owned = Album(
+                artist_id=artist.id,
+                title="Pacing Album",
+                tidal_id="5351",
+                status="owned",
+                kind="album",
+                release_date=date(2022, 4, 5),
+                extra={},
+            )
+            db.add(owned)
+            db.flush()
+            db.add(
+                Track(
+                    album_id=owned.id,
+                    title="First Song",
+                    path=track_relative,
+                    confidence=1.0,
+                    extra={},
+                )
+            )
+            db.commit()
+            artist_id = int(artist.id)
+            preview = resync.build_preview(
+                db,
+                db.get(Artist, artist_id),
+                settings,
+                discography=resync_source.discography("7001"),
+            )
+            assert preview.blockers == []
+            resync_job = Job(
+                kind="artist_resync",
+                status="queued",
+                priority=0,
+                payload={"artist_id": artist_id, "version": preview.version},
+                extra={
+                    "stage": "cleanup",
+                    "done_album_ids": [],
+                    "manifest": preview.manifest,
+                    "expected_version": preview.version,
+                },
+            )
+            db.add(resync_job)
+            db.commit()
+            resync_job_id = int(resync_job.id)
+
+        queued: list[int] = []
+        original_blocking = resync._cleanup_blocking_download_exists
+
+        def queue_download_then_check(
+            db: Session,
+            artist_id_arg: int,
+            *,
+            extra_tidal_ids: set[str] | None = None,
+        ) -> bool:
+            if not queued:
+                with factory() as other:
+                    download = Job(
+                        kind="download",
+                        status="queued",
+                        priority=0,
+                        payload={"tidal_id": "5351"},
+                        extra={},
+                        attempts=0,
+                        progress=0,
+                        next_run=utcnow(),
+                    )
+                    other.add(download)
+                    other.commit()
+                    queued.append(int(download.id))
+            return original_blocking(
+                db, artist_id_arg, extra_tidal_ids=extra_tidal_ids
+            )
+
+        monkeypatch.setattr(
+            resync, "_cleanup_blocking_download_exists", queue_download_then_check
+        )
+        assert dispatch.run_next(settings) is True
+        assert len(queued) == 1
+        with factory() as db:
+            row = db.get(Job, resync_job_id)
+            assert row is not None and row.status == "done", (row.error, row.extra)
+            download = db.get(Job, queued[0])
+            assert download is not None
+            assert download.status == "queued"
+            assert download.payload == {"tidal_id": "5351"}
+            assert download.extra.get("resync_job_id") == resync_job_id
+
+        assert dispatch.run_next(settings) is True
+        with factory() as db:
+            download = db.get(Job, queued[0])
+            assert download is not None and download.status == "done", (
+                download.error,
+                download.extra,
+            )
+            row = db.get(Job, resync_job_id)
+            assert row is not None and row.status == "done"
+    assert len(published) == 1
+
+def test_select_album_edition_exact_requested_id_disables_substitution() -> None:
+    def edition(album_id: str, title: str, track_id: str, **overrides: Any) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "id": album_id,
+            "title": title,
+            "artist": "Edition Artist",
+            "artist_id": "7001",
+            "cover": None,
+            "date": "2020-01-01",
+            "kind": "album",
+            "year": 2020,
+            "barcode": "0123456789012",
+            "explicit": False,
+            "quality": "LOSSLESS",
+            "immersive": False,
+            "deluxe": False,
+            "complete": True,
+            "tracks": [
+                {
+                    "id": track_id,
+                    "title": "Song",
+                    "artist": "Edition Artist",
+                    "artists": ["Edition Artist"],
+                    "disc": 1,
+                    "discs": 1,
+                    "track": 1,
+                    "isrc": "USEDT2400001",
+                }
+            ],
+        }
+        row.update(overrides)
+        return row
+
+    source = FakeSourceProvider(
+        artists=[{"id": "7001", "name": "Edition Artist"}],
+        albums=[
+            edition("8001", "Shared Title", "9001"),
+            edition(
+                "8002",
+                "Shared Title",
+                "9002",
+                date="2021-02-03",
+                year=2021,
+                explicit=True,
+                quality="HI_RES_LOSSLESS",
+                deluxe=True,
+            ),
+        ],
+    )
+    raw = source.album("8001")
+
+    chosen = library._select_album_edition(source, raw)
+    assert chosen["id"] == "8002"
+
+    exact = library._select_album_edition(source, raw, requested_id="8001")
+    assert exact["id"] == "8001"
+    assert [track["id"] for track in exact["tracks"]] == ["9001"]
+
+    with pytest.raises(
+        library.LibraryJobError,
+        match="TIDAL no longer offers this exact release",
+    ):
+        library._select_album_edition(source, raw, requested_id="8002")
+
+
+def test_resync_download_uses_exact_release_and_publishes_into_reserved_row(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    album = two_track_album(album_id="5361")
+    _source, processed, published = install_download_doubles(monkeypatch, album)
+    original_select = library._select_album_edition
+    selected_exact: list[str | None] = []
+
+    def select_spy(
+        source_arg: Any, album_arg: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        selected_exact.append(kwargs.get("requested_id"))
+        return original_select(source_arg, album_arg, **kwargs)
+
+    monkeypatch.setattr(library, "_select_album_edition", select_spy)
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(tmp_path / "library"),
+        staging_path=str(tmp_path / "staging"),
+        downloads_enabled=True,
+    )
+    with migrated_factory(fresh_db_url) as factory:
+        with factory() as db:
+            artist = Artist(
+                name="Pacing Artist",
+                tidal_id="7001",
+                monitored=True,
+                policy="all",
+                release_types=["album"],
+                extra={},
+            )
+            db.add(artist)
+            db.flush()
+            reserved = Album(
+                artist_id=artist.id,
+                title="Pacing Album",
+                tidal_id="5361",
+                status="wanted",
+                kind="album",
+                release_date=date(2022, 4, 5),
+                extra={},
+            )
+            db.add(reserved)
+            db.commit()
+            artist_id = int(artist.id)
+            reserved_id = int(reserved.id)
+        job_id = create_job(
+            factory,
+            "download",
+            {"tidal_id": "5361"},
+            extra={"resync_job_id": 77, "resync_album_id": reserved_id},
+        )
+        run_job(factory, job_id, settings)
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None and job.extra.get("phase") == "confirmed", job.extra
+            row = db.get(Album, reserved_id)
+            assert row is not None
+            assert row.status == "owned"
+            assert row.tidal_id == "5361"
+            assert int(row.artist_id) == artist_id
+            assert db.scalars(select(Album).where(Album.tidal_id == "5361")).all() == [row]
+            tracks = db.scalars(select(Track).where(Track.album_id == reserved_id)).all()
+            assert len(tracks) == 2
+            assert not [w for w in job_warnings(job) if "keeping the reserved artist" in w]
+    assert selected_exact == ["5361"]
+    assert [track_id for track_id, _path in _source.downloads] == ["6101", "6102"]
+    assert len(processed) == 2
+    assert len(published) == 1
+
+
+def test_resync_download_keeps_reserved_artist_and_warns_on_canonical_mismatch(
+    fresh_db_url: str,
+    settings_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    album = two_track_album(album_id="5362")
+    album["artist"] = "Canonical Artist"
+    album["artist_id"] = "7002"
+    _source, _processed, published = install_download_doubles(monkeypatch, album)
+    settings = settings_factory(
+        database_url=fresh_db_url,
+        library_path=str(tmp_path / "library"),
+        staging_path=str(tmp_path / "staging"),
+        downloads_enabled=True,
+    )
+    with migrated_factory(fresh_db_url) as factory:
+        with factory() as db:
+            reserved_artist = Artist(
+                name="Reserved Artist",
+                tidal_id="7001",
+                monitored=True,
+                policy="all",
+                release_types=["album"],
+                extra={},
+            )
+            canonical_artist = Artist(
+                name="Canonical Artist",
+                tidal_id="7002",
+                monitored=False,
+                policy="all",
+                release_types=["album"],
+                extra={},
+            )
+            db.add_all([reserved_artist, canonical_artist])
+            db.flush()
+            reserved = Album(
+                artist_id=reserved_artist.id,
+                title="Pacing Album",
+                tidal_id="5362",
+                status="wanted",
+                kind="album",
+                release_date=date(2022, 4, 5),
+                extra={},
+            )
+            db.add(reserved)
+            db.commit()
+            reserved_artist_id = int(reserved_artist.id)
+            canonical_artist_id = int(canonical_artist.id)
+            reserved_id = int(reserved.id)
+        job_id = create_job(
+            factory,
+            "download",
+            {"tidal_id": "5362"},
+            extra={"resync_job_id": 78, "resync_album_id": reserved_id},
+        )
+        run_job(factory, job_id, settings)
+        with factory() as db:
+            job = db.get(Job, job_id)
+            assert job is not None and job.extra.get("phase") == "confirmed", job.extra
+            row = db.get(Album, reserved_id)
+            assert row is not None
+            assert int(row.artist_id) == reserved_artist_id
+            assert row.status == "owned"
+            assert db.get(Artist, canonical_artist_id) is not None
+            warnings = job_warnings(job)
+            assert any("keeping the reserved artist" in item for item in warnings), warnings
+            tracks = db.scalars(select(Track).where(Track.album_id == reserved_id)).all()
+            assert len(tracks) == 2
+    assert len(published) == 1

@@ -167,15 +167,22 @@ variable table and defaults.
 
 ### Health endpoints
 
-- **`GET /healthz`** (liveness): returns `{"status":"ok"}` when the process is
-  serving. It does not check the database. The web Deployment probes it on
-  the `http` port.
-- **`GET /readyz`** (readiness): returns HTTP 200 with
-  `{"status":"ready","database":true,"migrations":true}` when the database is
-  reachable and the Alembic revision matches this image's head. Otherwise it
-  returns HTTP 503 with `status: "not ready"` and separate `database` and
-  `migrations` booleans. In `DEMO_MODE` it reports ready without checking a
-  database.
+- **`GET /healthz`** (liveness): returns `{"status":"ok"}` from the event
+  loop when the process is serving. It does not check the database or touch
+  the worker thread pool, so a busy request pool does not fail liveness. The
+  web Deployment probes it on the `http` port. Recommended liveness settings:
+  `periodSeconds: 10` or more (the base uses 30), `timeoutSeconds: 5` and
+  `failureThreshold: 3`.
+- **`GET /readyz`** (readiness): checks the database and Alembic revision on
+  a dedicated readiness connection pool (separate from request traffic),
+  running in its own small executor with a 3-second timeout. It returns HTTP
+  200 with `{"status":"ready","database":true,"migrations":true}` when the
+  database is reachable and the Alembic revision matches this image's head.
+  Otherwise it returns HTTP 503 with `status: "not ready"` and separate
+  `database` and `migrations` booleans; a failed or timed-out check reports
+  both false. In `DEMO_MODE` it reports ready without checking a database.
+  Keep the readiness probe's `timeoutSeconds` above 3 seconds (for example 5)
+  so the probe does not time out before the endpoint answers.
 - **`GET /metrics`**: Prometheus text format. If `METRICS_TOKEN` is set,
   require `Authorization: Bearer <token>`; a missing or wrong token returns
   401 with `WWW-Authenticate: Bearer`. A database failure does not fail the
@@ -184,6 +191,32 @@ variable table and defaults.
 
 Database-backed metrics are computed with cheap aggregate queries and cached
 for 15 seconds per process. Build and process metrics are always included.
+
+### Web TIDAL requests
+
+Web requests that need TIDAL (catalog search, artist TIDAL extras, adding an
+artist and the re-sync preview) bound their waits instead of holding the
+connection open. Provider and shared rate-limiter work gives up after about 5
+seconds total, including retries; concurrent fetches of the same artist's
+TIDAL extras wait up to 10 seconds for the per-artist lock. When the budget
+expires or TIDAL is paused, the API returns HTTP 503 with `Retry-After` (for
+example `TIDAL is busy, try again shortly` with `Retry-After: 5`, or `TIDAL
+is paused until <time>` with the seconds remaining). The re-sync dialog shows
+`TIDAL is busy right now` with `Try again`. The web layer releases its pooled
+database connection before waiting on TIDAL.
+
+### Probe failures
+
+If liveness probes fail under load, the web event loop is not answering
+requests. Slow or stuck TIDAL calls and a busy/slow database are the usual
+causes. Check TIDAL and PostgreSQL latency and pod logs, and upgrade to this
+version if the pod is on an older image whose web TIDAL calls and readiness
+checks were not bounded. Keep liveness probes at a period of at least 10
+seconds, timeout 5 seconds and failureThreshold 3; a failed liveness probe
+restarts the pod, while readiness failures only remove it from the Service
+during a rollout or database outage. In-process caches are bounded: Plex
+avatars keep a 24-hour TTL in at most 512 entries and 32 MiB (oldest evicted
+first), and per-artist TIDAL extras keep a 1-hour TTL in at most 256 entries.
 
 ### Metrics families
 

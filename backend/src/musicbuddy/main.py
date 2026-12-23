@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import resource
+import threading
 import time
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -35,6 +38,7 @@ from musicbuddy.core.metrics import MetricsCache, render_metrics
 from musicbuddy.db.session import (
     check_ready,
     create_engine_from_url,
+    create_readiness_engine_from_url,
     make_session_factory,
     run_migrations,
     seed_bootstrap_admin,
@@ -46,6 +50,21 @@ from musicbuddy.providers.plex import (
     PlexProvider,
     image_provider_for,
 )
+
+READINESS_CHECK_TIMEOUT_SECONDS = 3.0
+_READINESS_EXECUTOR: ThreadPoolExecutor | None = None
+_READINESS_EXECUTOR_LOCK = threading.Lock()
+
+
+def _readiness_executor() -> ThreadPoolExecutor:
+    global _READINESS_EXECUTOR
+    if _READINESS_EXECUTOR is None:
+        with _READINESS_EXECUTOR_LOCK:
+            if _READINESS_EXECUTOR is None:
+                _READINESS_EXECUTOR = ThreadPoolExecutor(
+                    max_workers=2, thread_name_prefix="musicbuddy-readyz"
+                )
+    return _READINESS_EXECUTOR
 
 
 def _static_root(settings: Settings) -> Path:
@@ -91,6 +110,7 @@ def create_app(
 
     if settings.demo_mode:
         engine = None
+        readiness_engine = None
         session_factory = None
         demo_state: DemoState | None = DemoState()
         provider: PlexProvider = plex_provider or FakePlexProvider()
@@ -99,6 +119,7 @@ def create_app(
         )
     else:
         engine = create_engine_from_url(settings.database_url)
+        readiness_engine = create_readiness_engine_from_url(settings.database_url)
         session_factory = make_session_factory(engine)
         run_migrations(settings.database_url)
         seed_bootstrap_admin(session_factory, settings)
@@ -113,6 +134,8 @@ def create_app(
         finally:
             if engine is not None:
                 engine.dispose()
+            if readiness_engine is not None:
+                readiness_engine.dispose()
 
     app = FastAPI(
         title="MusicBuddy",
@@ -124,6 +147,7 @@ def create_app(
     )
     app.state.settings = settings
     app.state.engine = engine
+    app.state.readiness_engine = readiness_engine
     app.state.session_factory = session_factory
     app.state.demo_state = demo_state
     app.state.plex_provider = provider
@@ -158,21 +182,30 @@ def create_app(
     app.include_router(review.router)
 
     @app.get("/healthz", include_in_schema=False)
-    def healthz() -> dict[str, str]:
+    async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
     @app.get("/readyz", include_in_schema=False)
-    def readyz(request: Request) -> JSONResponse:
+    async def readyz(request: Request) -> JSONResponse:
         current: Settings = request.app.state.settings
         if current.demo_mode:
             return JSONResponse({"status": "ready", "database": True, "migrations": True})
-        current_engine = request.app.state.engine
+        current_engine = request.app.state.readiness_engine
         if current_engine is None:
             return JSONResponse(
                 {"status": "not ready", "database": False, "migrations": False},
                 status_code=503,
             )
-        database_ok, migrations_ok = check_ready(current_engine)
+        loop = asyncio.get_running_loop()
+        try:
+            database_ok, migrations_ok = await asyncio.wait_for(
+                loop.run_in_executor(
+                    _readiness_executor(), check_ready, current_engine
+                ),
+                timeout=READINESS_CHECK_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            database_ok, migrations_ok = False, False
         if database_ok and migrations_ok:
             return JSONResponse({"status": "ready", "database": True, "migrations": True})
         return JSONResponse(

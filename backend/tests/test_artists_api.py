@@ -756,6 +756,7 @@ def test_artist_tidal_error_mapping_and_errors_not_cached(
     blocked = client.get(f"/api/artists/{artist_id}/tidal")
     assert blocked.status_code == 503, blocked.text
     assert "paused until" in blocked.json()["detail"]
+    assert int(blocked.headers["Retry-After"]) >= 0
     blocked_again = client.get(f"/api/artists/{artist_id}/tidal")
     assert blocked_again.status_code == 503
     assert blocked_provider.calls == 2
@@ -1049,3 +1050,54 @@ def test_artist_tidal_coalesces_concurrent_cache_misses(
     assert errors == []
     assert statuses == [200] * workers
     assert provider.calls == 1
+
+
+def test_artist_tidal_key_lock_timeout_returns_503_and_prunes_locks(
+    client: TestClient, app: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _admin_login(client)
+    provider = FakeSourceProvider(
+        artists=[{"id": "555", "name": "Tidal Artist"}],
+        albums=[],
+    )
+    app.state.tidal_source_provider = provider
+    with app.state.session_factory() as db:
+        artist = Artist(name="Tidal Artist", tidal_id="555", extra={})
+        db.add(artist)
+        db.commit()
+        artist_id = artist.id
+    _link_download(app)
+
+    cache = artists_api._TidalArtistCache()
+    app.state.artist_tidal_cache = cache
+    monkeypatch.setattr(artists_api, "TIDAL_KEY_LOCK_TIMEOUT_SECONDS", 0.05)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def hold_key_lock() -> None:
+        with cache.key_lock("555"):
+            entered.set()
+            release.wait(5.0)
+
+    holder = threading.Thread(target=hold_key_lock, daemon=True)
+    holder.start()
+    response: Any = None
+    started = time.monotonic()
+    try:
+        assert entered.wait(2.0)
+        response = client.get(f"/api/artists/{artist_id}/tidal")
+    finally:
+        release.set()
+        holder.join(timeout=5.0)
+    elapsed = time.monotonic() - started
+
+    assert response is not None
+    assert response.status_code == 503, response.text
+    assert response.json() == {"detail": "TIDAL is busy, try again shortly"}
+    assert response.headers["Retry-After"] == "5"
+    assert elapsed < 2.0
+    assert cache._key_locks == {}
+
+    ok = client.get(f"/api/artists/{artist_id}/tidal")
+    assert ok.status_code == 200, ok.text
+    assert cache._key_locks == {}

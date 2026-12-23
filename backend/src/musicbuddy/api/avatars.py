@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import ipaddress
 import socket
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
+import anyio
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
 
@@ -18,10 +20,12 @@ from musicbuddy.core.config import Settings
 from musicbuddy.db.models import User
 
 AVATAR_TIMEOUT_SECONDS = 5.0
+AVATAR_DNS_TIMEOUT_SECONDS = 3.0
 AVATAR_MAX_BYTES = 1024 * 1024
 AVATAR_MAX_REDIRECTS = 3
 AVATAR_CACHE_TTL_SECONDS = 24 * 60 * 60
 AVATAR_CACHE_MAX_ENTRIES = 512
+AVATAR_CACHE_MAX_BYTES = 32 * 1024 * 1024
 AVATAR_BROWSER_CACHE_CONTROL = "private, max-age=3600"
 ALLOWED_CONTENT_TYPES = frozenset(
     {"image/png", "image/jpeg", "image/gif", "image/webp"}
@@ -29,7 +33,7 @@ ALLOWED_CONTENT_TYPES = frozenset(
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
 
-AddressResolver = Callable[[str, int], Iterable[str]]
+AddressResolver = Callable[[str, int], Awaitable[Iterable[str]]]
 
 router = APIRouter()
 
@@ -77,9 +81,13 @@ def is_allowed_avatar_url(url: object) -> bool:
     return host == "plex.tv" or host.endswith(".plex.tv")
 
 
-def _default_resolver(host: str, port: int) -> list[str]:
+async def _default_resolver(host: str, port: int) -> list[str]:
     """Resolve a hostname to its IP address strings using getaddrinfo."""
-    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    loop = asyncio.get_running_loop()
+    infos = await asyncio.wait_for(
+        loop.getaddrinfo(host, port, type=socket.SOCK_STREAM),
+        timeout=AVATAR_DNS_TIMEOUT_SECONDS,
+    )
     addresses: list[str] = []
     for info in infos:
         sockaddr = info[4]
@@ -127,12 +135,15 @@ class AvatarFetcher:
         clock: Callable[[], float] = time.monotonic,
         cache_ttl: float = AVATAR_CACHE_TTL_SECONDS,
         cache_max: int = AVATAR_CACHE_MAX_ENTRIES,
+        cache_max_bytes: int = AVATAR_CACHE_MAX_BYTES,
     ) -> None:
         self._client = client
         self._resolver = resolver
         self._clock = clock
         self._cache_ttl = cache_ttl
         self._cache_max = cache_max
+        self._cache_max_bytes = cache_max_bytes
+        self._cache_bytes = 0
         self._cache: OrderedDict[tuple[int, str], tuple[float, AvatarImage]] = (
             OrderedDict()
         )
@@ -141,8 +152,18 @@ class AvatarFetcher:
     def cache_size(self) -> int:
         return len(self._cache)
 
+    @property
+    def cache_bytes(self) -> int:
+        return self._cache_bytes
+
     def clear_cache(self) -> None:
         self._cache.clear()
+        self._cache_bytes = 0
+
+    def _drop(self, key: tuple[int, str]) -> None:
+        entry = self._cache.pop(key, None)
+        if entry is not None:
+            self._cache_bytes -= len(entry[1].data)
 
     async def get(self, user_id: int, thumb: str) -> AvatarImage:
         key = (user_id, thumb_hash(thumb))
@@ -153,19 +174,31 @@ class AvatarFetcher:
             if expires_at > now:
                 self._cache.move_to_end(key)
                 return image
-            del self._cache[key]
+            self._drop(key)
 
         image = await self._fetch(thumb)
+        existing = self._cache.get(key)
+        if existing is not None:
+            self._cache_bytes -= len(existing[1].data)
         self._cache[key] = (self._clock() + self._cache_ttl, image)
+        self._cache_bytes += len(image.data)
         self._cache.move_to_end(key)
-        while len(self._cache) > self._cache_max:
-            self._cache.popitem(last=False)
+        while self._cache and (
+            len(self._cache) > self._cache_max
+            or self._cache_bytes > self._cache_max_bytes
+        ):
+            oldest = next(iter(self._cache))
+            self._drop(oldest)
         return image
 
-    def _resolve_public_address(self, host: str, port: int) -> str:
+    async def _resolve_public_address(self, host: str, port: int) -> str:
         try:
-            raw_addresses = list(self._resolver(host, port))
-        except (OSError, UnicodeError):
+            resolved = await asyncio.wait_for(
+                self._resolver(host, port),
+                timeout=AVATAR_DNS_TIMEOUT_SECONDS,
+            )
+            raw_addresses = list(resolved)
+        except (OSError, UnicodeError, TimeoutError):
             raise AvatarError("Unable to resolve avatar host") from None
         if not raw_addresses:
             raise AvatarError("Unable to resolve avatar host")
@@ -200,7 +233,7 @@ class AvatarFetcher:
             if not is_allowed_avatar_url(current):
                 raise AvatarError("Invalid avatar URL")
             host = (urlsplit(current).hostname or "").lower()
-            address = self._resolve_public_address(host, 443)
+            address = await self._resolve_public_address(host, 443)
             try:
                 pinned_url = httpx.URL(current).copy_with(host=address)
             except (ValueError, httpx.InvalidURL):
@@ -272,13 +305,15 @@ async def get_user_avatar(user_id: int, request: Request) -> Response:
 
     from musicbuddy.api.auth import _require_user, db_session
 
-    with db_session(request) as db:
-        _require_user(request, db)
-        user = db.get(User, user_id)
-        if user is None or user.disabled or not user.plex_thumb:
-            raise HTTPException(status_code=404, detail="Avatar not found")
-        thumb = user.plex_thumb
-        cache_user_id = int(user.id)
+    def load_user_thumb() -> tuple[int, str]:
+        with db_session(request) as db:
+            _require_user(request, db)
+            user = db.get(User, user_id)
+            if user is None or user.disabled or not user.plex_thumb:
+                raise HTTPException(status_code=404, detail="Avatar not found")
+            return int(user.id), user.plex_thumb
+
+    cache_user_id, thumb = await anyio.to_thread.run_sync(load_user_thumb)
 
     fetcher: AvatarFetcher = request.app.state.avatar_fetcher
     try:
@@ -300,9 +335,11 @@ async def get_user_avatar(user_id: int, request: Request) -> Response:
 
 __all__ = [
     "ALLOWED_CONTENT_TYPES",
+    "AVATAR_CACHE_MAX_BYTES",
     "AVATAR_CACHE_MAX_ENTRIES",
     "AVATAR_CACHE_TTL_SECONDS",
     "AVATAR_BROWSER_CACHE_CONTROL",
+    "AVATAR_DNS_TIMEOUT_SECONDS",
     "AVATAR_MAX_BYTES",
     "AVATAR_MAX_REDIRECTS",
     "AVATAR_TIMEOUT_SECONDS",

@@ -105,7 +105,7 @@ Default schedules are five-field cron expressions evaluated in the configured ti
 
 - Plex sign-in (`GET /api/v2/user`) and Plex account sync store the account's `thumb` URL in `users.plex_thumb`; migration `0018_user_avatar` adds the nullable column. A missing thumbnail does not clear an existing URL.
 - `GET /api/users/{id}/avatar` serves the image itself so browsers never contact plex.tv. Only `https` URLs on `plex.tv` or its subdomains are fetched, and only public IPs are used; the response must be an image (`image/png`, `image/jpeg`, `image/gif` or `image/webp`) of at most 1 MB. Redirects must stay on allowed hosts (at most 3).
-- Any signed-in household member can view avatars of enabled users, the same visibility as names; disabled users' avatars are not served. Successful fetches are cached 24 hours in the web process (bounded in memory) and sent with `Cache-Control: private, max-age=86400`, `ETag` and `X-Content-Type-Options: nosniff`.
+- Any signed-in household member can view avatars of enabled users, the same visibility as names; disabled users' avatars are not served. Successful fetches are cached 24 hours in the web process, capped at 512 entries and 32 MiB (oldest evicted first), and sent with `Cache-Control: private, max-age=3600`, `ETag` and `X-Content-Type-Options: nosniff`.
 - An avatar that fails validation or redirects off plex.tv (for example some Gravatar-backed pictures) returns 404 and the UI falls back to initials. In `DEMO_MODE`, avatars return 404 and the demo uses inline pictures.
 
 ## Sessions, CSRF and proxies
@@ -120,7 +120,7 @@ Default schedules are five-field cron expressions evaluated in the configured ti
 
 - `musicbuddy migrate` - apply Alembic migrations under a PostgreSQL advisory lock (including the Procrastinate queue schema in revision `0002_queue`), encrypt legacy plaintext settings and seed the bootstrap admin. Migration URLs are passed through Alembic config attributes so percent-encoded credentials are not interpolated.
 - `musicbuddy web` - run migrations before serving, then start the API and SPA on `0.0.0.0:8080`. Log format follows `LOG_FORMAT`.
-- `musicbuddy worker` - configure logging and return immediately in `DEMO_MODE`; otherwise run migrations, encrypt legacy plaintext settings, seed the bootstrap admin, then start the Procrastinate worker. One elected leader holds a PostgreSQL advisory lock to enqueue due schedules, while every worker processes queued jobs and delivers pending notifications. Known job kinds are `import` and `download`; `release_check`, `discography_sync`, `availability_check`, `recycle_purge` and `link_health`; `plex_poll`, `plex_accounts_sync`, `plex_library_map` and `listen_match`; `relay_listens` and `listen_import`; `discovery_refresh`; `metadata_verify`; and `quality_scan` and `duplicate_scan`.
+- `musicbuddy worker` - configure logging and return immediately in `DEMO_MODE`; otherwise run migrations, encrypt legacy plaintext settings, seed the bootstrap admin, then start the Procrastinate worker. One elected leader holds a PostgreSQL advisory lock to enqueue due schedules, while every worker processes queued jobs and delivers pending notifications. Known job kinds are `import`, `download` and `artist_resync`; `release_check`, `discography_sync`, `availability_check`, `recycle_purge` and `link_health`; `plex_poll`, `plex_accounts_sync`, `plex_library_map` and `listen_match`; `relay_listens` and `listen_import`; `discovery_refresh`; `metadata_verify`; and `quality_scan` and `duplicate_scan`.
 
 ## Endpoints
 
@@ -135,7 +135,7 @@ Auth, session and users:
 - `PATCH /api/me/theme` - `{theme}` with `dark`, `light`, `system`, `tokyo-night`, `tokyo-night-storm`, `tokyo-night-day`, `catppuccin-latte`, `catppuccin-frappe`, `catppuccin-macchiato` or `catppuccin-mocha`.
 - `GET /api/users` - active users (admin). Each row is `{id, name, role, theme, avatar, needs_approval, quota_artists_week, quota_gb_week, plex_account_id, login_access}`; `avatar` is a same-origin avatar URL or `null`; `login_access` is `profile`, `granted`, `configured` or `bootstrap`.
 - `PATCH /api/users/{user_id}` - set `needs_approval`, weekly `quota_artists_week` / `quota_gb_week`, or grant/revoke member Plex login with `plex_login_granted` (admin). Granting requires a Plex profile with a positive `plex_account_id` not in `PLEX_ADMIN_IDS`/`PLEX_MEMBER_IDS` and not disabled; revoking clears the stored Plex token and sessions.
-- `GET /api/users/{user_id}/avatar` - Plex avatar image proxied by MusicBuddy for any signed-in household member; 404 when the user is disabled, has no stored avatar, or the image cannot be fetched or validates outside allowed https plex.tv hosts (including an off-plex.tv redirect). Successful images are cached 24 hours server-side.
+- `GET /api/users/{user_id}/avatar` - Plex avatar image proxied by MusicBuddy for any signed-in household member; 404 when the user is disabled, has no stored avatar, or the image cannot be fetched or validates outside allowed https plex.tv hosts (including an off-plex.tv redirect). Successful images are cached 24 hours server-side in a cache capped at 512 entries and 32 MiB.
 
 Plex, webhooks and listen ingest:
 
@@ -163,10 +163,12 @@ Library, downloads, review and jobs:
 - `POST /api/downloads` - request an album download (`{tidal_id}`).
 - `GET /api/jobs` - job page and whether downloads are enabled. Optional query `kind`, `limit` (1-100) and `offset` (0 or more); returns `{jobs, downloads_enabled, total, kinds}` with `total` and `kinds` scoped to the caller's visible jobs.
 - `GET /api/jobs/{job_id}/runs` - run history for a job.
-- `POST /api/jobs/{job_id}/{action}` - pause, resume, retry or cancel a job; retry clears that job's previous warnings while keeping its other state.
+- `POST /api/jobs/{job_id}/{action}` - pause, resume, retry or cancel a job; retry clears that job's previous warnings while keeping its other state. A failed or cancelled `artist_resync` cannot be retried or resumed: returns 409 `Start a new re-sync from the artist page` (a paused re-sync can be resumed).
 - `PATCH /api/artists/{artist_id}` - set `monitored`, `policy` (`all`, `albums`, `albums_eps`, `future`) or `release_types`.
 - `GET /api/artists/{artist_id}` - artist page: artist summary plus `owned` albums, `missing` releases (wanted, queued, downloading or failed) and `upcoming` releases (counted from today in the configured time zone).
 - `GET /api/artists/{artist_id}/tidal` - TIDAL photo (`image`), bio, up to 10 `top_tracks` and `tidal_url`; returns `linked: false` without a TIDAL ID, requires the linked download account (400 when unlinked), and caches successful results 1 hour in the web process; linking or unlinking the download account clears the cache.
+- `GET /api/artists/{artist_id}/resync` - admin preview of what re-syncing the artist from TIDAL will do: `{albums, tracks, bytes, paths, will_download, not_returning, blockers, policy, release_types, version}`. `albums`/`tracks` count owned (and superseded) albums and tracks; `bytes` is `null` when any track size is unknown; `paths` lists up to 50 album folders; `will_download` lists TIDAL releases matching the policy (`{tidal_id, title, kind, release_date}`); `not_returning` lists owned albums absent from that set; `blockers` explains why it cannot run, including non-exclusive album folders and offending file names. An album folder may contain only that album's tracks, `cover`/`folder`/`front`/`album` artwork images (`.jpg`, `.jpeg`, `.png`, `.webp`) and `.cue`, `.log`, `.m3u`, `.m3u8` files; other files (for example other images, `.txt` or `.nfo`), symlinks and other albums' tracks block it. The version hashes the manifest used on confirm.
+- `POST /api/artists/{artist_id}/resync` - admin confirm with `{version}`; returns `202 {id}` (the `artist_resync` job id) and starts monitoring the artist if it was not monitored. Only one confirm per artist goes through at a time. Returns 409 when the version is stale (`changed since you opened this`), when another re-sync for the artist is queued, running or paused (`already in progress`), or when `blockers` is non-empty (first blocker as `detail`); 404 for an unknown artist; only one re-sync per artist runs at a time. Before the first move the job re-checks the manifest (`version`, TIDAL link, every album, track path and file), verifies TIDAL still lists every release (waits 5 minutes and retries if TIDAL is unreachable, fails if a release disappeared) and reserves the releases for the artist (fails if another artist has one); nothing moves if any check fails. Once any album has moved, a later album whose tracks or files changed is skipped with a warning and left in place, and the job still queues the confirmed downloads. Cleanup runs before queued downloads for the artist; only running or mid-publish downloads delay it (by 5 minutes); the recycle purge keeps recycled copies with the job's operation IDs until the job ends. A re-sync download fetches exactly the confirmed TIDAL release (no edition substitution; fails with `TIDAL no longer offers this exact release`), stays on the same artist (warning if TIDAL now lists it under another), and fails (`Destination folder already has files; not replacing`) instead of overwriting a destination folder that already has files.
 - `GET /api/wanted` - wanted albums and releases.
 - `GET /api/review` - metadata drift and duplicate review items, filterable by kind and status (admin).
 - `GET /api/review/counts` - open review counts (admin).
@@ -187,6 +189,7 @@ Calendar and notifications:
 
 TIDAL, catalog and relays:
 
+- Web requests that call TIDAL wait at most about 5 seconds for provider and shared rate-limiter work (up to 10 seconds for a concurrent per-artist TIDAL extras lock), then return 503 with `Retry-After` when TIDAL is busy or paused; pooled database connections are released before waiting on TIDAL.
 - `GET /api/tidal` - personal and shared download account link status.
 - `POST /api/tidal/connect` - `{kind}` of `personal` or `download`; returns the TIDAL login URL (`download` is admin only).
 - `POST /api/tidal/complete` - complete the shared download account login from the redirect URL (admin).
@@ -229,8 +232,8 @@ Admin settings, limits, schedules and docs:
 - `GET /api/schedules` - schedules with last and next run times (admin).
 - `GET /api/docs` - OpenAPI docs.
 - `GET /api/openapi.json` - OpenAPI schema.
-- `GET /healthz` - process health.
-- `GET /readyz` - database reachability and migration current check.
+- `GET /healthz` - event-loop liveness (`{"status":"ok"}`); does not check the database or touch the worker thread pool.
+- `GET /readyz` - readiness: database reachability and migration current check on a dedicated connection pool with a 3-second timeout; 503 with `database`/`migrations` booleans when not ready.
 - `GET /metrics` - Prometheus metrics in text format, plus process/build metrics. See Logging and metrics below.
 - `GET /{full_path:path}` - serve the built SPA and its static assets from `STATIC_DIR`.
 

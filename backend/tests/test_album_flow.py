@@ -357,6 +357,13 @@ def test_album_download_flow_publishes_tagged_tracks_and_repeats_stably(
         assert queued["error"] is None
 
         assert dispatch.run_next(flow.settings) is True
+        with flow.app.state.session_factory() as db:
+            follow_up = db.scalars(
+                select(Job).where(Job.kind == "listen_match")
+            ).one()
+            assert follow_up.status == "queued"
+            assert follow_up.payload == {"trigger": "download", "job_id": job_id}
+        assert dispatch.run_next(flow.settings) is True
         assert dispatch.run_next(flow.settings) is False
 
         assert release_route.call_count == 1
@@ -378,8 +385,11 @@ def test_album_download_flow_publishes_tagged_tracks_and_repeats_stably(
         assert jobs.status_code == 200, jobs.text
         jobs_payload = jobs.json()
         assert jobs_payload["downloads_enabled"] is True
-        assert len(jobs_payload["jobs"]) == 1
-        done = jobs_payload["jobs"][0]
+        assert sorted(item["kind"] for item in jobs_payload["jobs"]) == [
+            "download",
+            "listen_match",
+        ]
+        done = next(item for item in jobs_payload["jobs"] if item["id"] == job_id)
         assert done["id"] == job_id
         assert done["kind"] == "download"
         assert done["title"] == "Flow Album"
@@ -426,11 +436,13 @@ def test_album_download_flow_publishes_tagged_tracks_and_repeats_stably(
             ]
             assert [row.confidence for row in track_rows] == [0.95, 0.95]
             job_rows = db.scalars(select(Job)).all()
-            assert len(job_rows) == 1
-            assert job_rows[0].status == "done"
-            assert job_rows[0].attempts == 1
-            assert job_rows[0].payload == {"tidal_id": "123"}
-            assert job_rows[0].error is None
+            assert len(job_rows) == 2
+            download_rows = [row for row in job_rows if row.kind == "download"]
+            assert len(download_rows) == 1
+            assert download_rows[0].status == "done"
+            assert download_rows[0].attempts == 1
+            assert download_rows[0].payload == {"tidal_id": "123"}
+            assert download_rows[0].error is None
 
         first_files = {
             path.relative_to(flow.album_dir).as_posix(): path.read_bytes()
@@ -446,6 +458,19 @@ def test_album_download_flow_publishes_tagged_tracks_and_repeats_stably(
         assert repeated.status_code == 200, repeated.text
         repeat_job_id = repeated.json()["id"]
         assert repeat_job_id != job_id
+        assert dispatch.run_next(flow.settings) is True
+        with flow.app.state.session_factory() as db:
+            follow_up = db.scalars(
+                select(Job)
+                .where(Job.kind == "listen_match")
+                .order_by(Job.id)
+            ).all()
+            assert len(follow_up) == 2
+            assert follow_up[-1].status == "queued"
+            assert follow_up[-1].payload == {
+                "trigger": "download",
+                "job_id": repeat_job_id,
+            }
         assert dispatch.run_next(flow.settings) is True
         assert dispatch.run_next(flow.settings) is False
 
@@ -471,12 +496,20 @@ def test_album_download_flow_publishes_tagged_tracks_and_repeats_stably(
         assert jobs_after.status_code == 200, jobs_after.text
         jobs_after_payload = jobs_after.json()
         assert jobs_after_payload["downloads_enabled"] is True
-        assert len(jobs_after_payload["jobs"]) == 2
-        assert {item["id"] for item in jobs_after_payload["jobs"]} == {
+        assert sorted(item["kind"] for item in jobs_after_payload["jobs"]) == [
+            "download",
+            "download",
+            "listen_match",
+            "listen_match",
+        ]
+        download_jobs = [
+            item for item in jobs_after_payload["jobs"] if item["kind"] == "download"
+        ]
+        assert {item["id"] for item in download_jobs} == {
             job_id,
             repeat_job_id,
         }
-        for item in jobs_after_payload["jobs"]:
+        for item in download_jobs:
             assert item["kind"] == "download"
             assert item["title"] == "Flow Album"
             assert item["status"] == "done"
@@ -487,4 +520,11 @@ def test_album_download_flow_publishes_tagged_tracks_and_repeats_stably(
         with flow.app.state.session_factory() as db:
             assert len(db.scalars(select(Album)).all()) == 1
             assert len(db.scalars(select(Track)).all()) == 2
-            assert len(db.scalars(select(Job)).all()) == 2
+            job_rows = db.scalars(select(Job)).all()
+            assert len(job_rows) == 4
+            assert sorted(row.kind for row in job_rows) == [
+                "download",
+                "download",
+                "listen_match",
+                "listen_match",
+            ]

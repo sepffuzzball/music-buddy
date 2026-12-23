@@ -1934,3 +1934,50 @@ def test_fill_album_cover_if_empty_does_not_overwrite_concurrent_fill(
     stored = db.get(Album, album_id)
     assert stored is not None
     assert stored.cover == "https://winner.test/cover.jpg"
+
+def test_recycle_purge_keeps_entries_for_active_resync_jobs(
+    db: Session,
+    settings_factory: Any,
+    tmp_path: Path,
+) -> None:
+    library = tmp_path / "library"
+    library.mkdir(parents=True)
+    now = datetime.now(UTC)
+    resync_job = Job(
+        kind="artist_resync",
+        status="running",
+        priority=0,
+        payload={"artist_id": 1, "version": "v1"},
+        extra={"stage": "cleanup"},
+    )
+    db.add(resync_job)
+    db.commit()
+    resync_job_id = int(resync_job.id)
+    op_id = f"resync:{resync_job_id}:5"
+    old_tree = library / "old-album"
+    old_tree.mkdir()
+    (old_tree / "track.flac").write_bytes(b"resync")
+    resync_recycled = recycle.move(library, old_tree, op_id=op_id, now=now - timedelta(days=30))
+    plain_tree = library / "plain-album"
+    plain_tree.mkdir()
+    (plain_tree / "track.flac").write_bytes(b"plain")
+    plain_recycled = recycle.move(library, plain_tree, now=now - timedelta(days=30))
+
+    settings = settings_factory(library_path=str(library))
+    purge_job = Job(kind="recycle_purge", payload={})
+    db.add(purge_job)
+    db.commit()
+    monitor.handle(db, purge_job, settings)
+
+    assert resync_recycled.exists()
+    assert not plain_recycled.exists()
+
+    resync_row = db.get(Job, resync_job_id)
+    assert resync_row is not None
+    resync_row.status = "done"
+    db.commit()
+    second_purge = Job(kind="recycle_purge", payload={})
+    db.add(second_purge)
+    db.commit()
+    monitor.handle(db, second_purge, settings)
+    assert not resync_recycled.exists()

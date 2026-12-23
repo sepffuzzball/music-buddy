@@ -4,21 +4,23 @@ from __future__ import annotations
 
 import time
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from threading import Lock
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import and_, distinct, func, or_, select
 from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.orm import Session
 
 from musicbuddy.api import access, import_review, tidal
+from musicbuddy.api.auth import verify_mutation
 from musicbuddy.api.library import AlbumOut, _contains, _search_term, album_out
 from musicbuddy.api.monitor import _release_cover
-from musicbuddy.core import settings_store
+from musicbuddy.core import approvals, settings_store
 from musicbuddy.core.artwork import album_cover_url
 from musicbuddy.core.config import Settings
 from musicbuddy.core.security import utcnow
@@ -32,6 +34,9 @@ from musicbuddy.db.music import (
     Release,
     Track,
 )
+from musicbuddy.jobs import monitor, resync
+from musicbuddy.jobs.dispatch import enqueue
+from musicbuddy.jobs.registry import PRIORITY
 from musicbuddy.providers.tidal import DOWNLOAD_LINK_KEY
 
 router = APIRouter()
@@ -42,6 +47,12 @@ TIDAL_CACHE_TTL_SECONDS = 60 * 60
 TIDAL_CACHE_MAX_ENTRIES = 256
 TIDAL_TOP_TRACKS_LIMIT = 10
 TIDAL_CACHE_CONTROL = "private, max-age=300"
+TIDAL_KEY_LOCK_TIMEOUT_SECONDS = 10.0
+TIDAL_BUSY_RETRY_AFTER_SECONDS = 5
+
+
+class _KeyLockTimeout(RuntimeError):
+    """Raised when a per-artist TIDAL fetch lock is not acquired in time."""
 
 
 class ArtistSummary(BaseModel):
@@ -94,6 +105,39 @@ class ArtistTidalOut(BaseModel):
     tidal_url: str | None
 
 
+class ArtistResyncDownloadOut(BaseModel):
+    tidal_id: str
+    title: str
+    kind: str
+    release_date: str | None
+
+
+class ArtistResyncNotReturningOut(BaseModel):
+    id: int
+    title: str
+
+
+class ArtistResyncPreviewOut(BaseModel):
+    albums: int
+    tracks: int
+    bytes: int | None
+    paths: list[str]
+    will_download: list[ArtistResyncDownloadOut]
+    not_returning: list[ArtistResyncNotReturningOut]
+    blockers: list[str]
+    policy: str | None
+    release_types: list[str]
+    version: str
+
+
+class ArtistResyncIn(BaseModel):
+    version: str = Field(min_length=1, max_length=256)
+
+
+class ArtistResyncOut(BaseModel):
+    id: int
+
+
 class SummaryArtistsOut(BaseModel):
     total: int
     monitored: int
@@ -141,15 +185,34 @@ class _TidalArtistCache:
     def __init__(self) -> None:
         self._entries: OrderedDict[str, tuple[float, ArtistTidalOut]] = OrderedDict()
         self._lock = Lock()
-        self._key_locks: dict[str, Lock] = {}
+        self._key_locks: dict[str, tuple[Lock, int]] = {}
 
-    def key_lock(self, key: str) -> Lock:
+    @contextmanager
+    def key_lock(self, key: str) -> Iterator[None]:
         with self._lock:
-            lock = self._key_locks.get(key)
-            if lock is None:
+            entry = self._key_locks.get(key)
+            if entry is None:
                 lock = Lock()
-                self._key_locks[key] = lock
-            return lock
+                users = 0
+            else:
+                lock, users = entry
+            self._key_locks[key] = (lock, users + 1)
+        acquired = lock.acquire(timeout=TIDAL_KEY_LOCK_TIMEOUT_SECONDS)
+        try:
+            if not acquired:
+                raise _KeyLockTimeout(key)
+            yield
+        finally:
+            if acquired:
+                lock.release()
+            with self._lock:
+                current = self._key_locks.get(key)
+                if current is not None and current[0] is lock:
+                    remaining = current[1] - 1
+                    if remaining <= 0:
+                        del self._key_locks[key]
+                    else:
+                        self._key_locks[key] = (lock, remaining)
 
     def clear(self) -> None:
         with self._lock:
@@ -591,24 +654,208 @@ def get_artist_tidal(
         raise HTTPException(
             status_code=400, detail="TIDAL download account is not linked"
         )
+    # Do not hold the request's pooled DB connection while waiting for the
+    # per-artist lock or while TIDAL is being called.
+    db.commit()
 
     cache = _tidal_cache(request)
-    with cache.key_lock(key):
-        cached = cache.get(key)
-        if cached is not _CACHE_MISS:
-            return cast(ArtistTidalOut, cached)
+    try:
+        with cache.key_lock(key):
+            cached = cache.get(key)
+            if cached is not _CACHE_MISS:
+                return cast(ArtistTidalOut, cached)
 
-        settings: Settings = request.app.state.settings
-        provider = tidal._source_provider(request, db, settings)
-        details = tidal._provider_operation(
-            lambda: provider.artist_details(
-                key,
-                top_tracks_limit=TIDAL_TOP_TRACKS_LIMIT,
-                include_bio=True,
+            settings: Settings = request.app.state.settings
+            provider = tidal._source_provider(
+                request,
+                db,
+                settings,
+                max_wait=tidal.WEB_SOURCE_MAX_WAIT_SECONDS,
             )
+            # source_for() may query the link through this session; release it
+            # before the actual provider fetch.
+            db.commit()
+            details = tidal._provider_operation(
+                lambda: provider.artist_details(
+                    key,
+                    top_tracks_limit=TIDAL_TOP_TRACKS_LIMIT,
+                    include_bio=True,
+                )
+            )
+            if details is not None and not isinstance(details, Mapping):
+                raise HTTPException(status_code=502, detail="TIDAL is unavailable")
+            result = _tidal_artist_out(
+                details if isinstance(details, Mapping) else None
+            )
+            cache.set(key, result)
+            return result
+    except _KeyLockTimeout:
+        raise HTTPException(
+            status_code=503,
+            detail="TIDAL is busy, try again shortly",
+            headers={"Retry-After": str(TIDAL_BUSY_RETRY_AFTER_SECONDS)},
+        ) from None
+
+def _resync_preview(
+    request: Request,
+    db: Session,
+    artist: Artist,
+    settings: Settings,
+) -> resync.ResyncPreview:
+    discography: list[dict[str, Any]] = []
+    tidal_id = _string(artist.tidal_id)
+    if tidal_id is not None:
+        # Do not hold a pooled DB connection while waiting on TIDAL.
+        db.commit()
+        try:
+            provider = tidal._source_provider(
+                request,
+                db,
+                settings,
+                max_wait=tidal.WEB_SOURCE_MAX_WAIT_SECONDS,
+            )
+        except HTTPException as exc:
+            # An unlinked download account is reported as a preview blocker.
+            if exc.status_code != 400:
+                raise
+            provider = None
+        if provider is not None:
+            # source_for() may query links through this session; release it
+            # before the actual provider fetch.
+            db.commit()
+            try:
+                rows = tidal._provider_operation(
+                    lambda: provider.discography(tidal_id)
+                )
+            finally:
+                close = getattr(provider, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+            if not isinstance(rows, list):
+                raise HTTPException(
+                    status_code=502, detail="TIDAL is unavailable"
+                )
+            discography = [
+                {str(key): value for key, value in row.items()}
+                for row in rows
+                if isinstance(row, Mapping)
+            ]
+    return resync.build_preview(
+        db, artist, settings, discography=discography
+    )
+
+
+def _resync_preview_out(
+    preview: resync.ResyncPreview,
+) -> ArtistResyncPreviewOut:
+    return ArtistResyncPreviewOut(
+        albums=preview.albums,
+        tracks=preview.tracks,
+        bytes=preview.bytes,
+        paths=preview.paths,
+        will_download=[
+            ArtistResyncDownloadOut(
+                tidal_id=str(item["tidal_id"]),
+                title=str(item["title"]),
+                kind=str(item["kind"]),
+                release_date=item.get("release_date"),
+            )
+            for item in preview.will_download
+        ],
+        not_returning=[
+            ArtistResyncNotReturningOut(
+                id=int(item["id"]),
+                title=str(item["title"]),
+            )
+            for item in preview.not_returning
+        ],
+        blockers=preview.blockers,
+        policy=preview.policy,
+        release_types=preview.release_types,
+        version=preview.version,
+    )
+
+
+@router.get("/api/artists/{artist_id}/resync", response_model=ArtistResyncPreviewOut)
+def get_artist_resync(
+    artist_id: int,
+    request: Request,
+    db: Session = Depends(access.database),
+    _current: User = Depends(access.admin),
+) -> ArtistResyncPreviewOut:
+    artist = db.get(Artist, artist_id)
+    if artist is None:
+        raise HTTPException(status_code=404, detail="Artist not found")
+    settings: Settings = request.app.state.settings
+    preview = _resync_preview(request, db, artist, settings)
+    return _resync_preview_out(preview)
+
+
+@router.post(
+    "/api/artists/{artist_id}/resync",
+    response_model=ArtistResyncOut,
+    status_code=202,
+    dependencies=[Depends(verify_mutation)],
+)
+def post_artist_resync(
+    artist_id: int,
+    payload: ArtistResyncIn,
+    request: Request,
+    db: Session = Depends(access.database),
+    current: User = Depends(access.admin),
+) -> ArtistResyncOut:
+    artist = db.get(Artist, artist_id)
+    if artist is None:
+        raise HTTPException(status_code=404, detail="Artist not found")
+    settings: Settings = request.app.state.settings
+    monitor.lock_artist(db, int(artist.id))
+    if resync.active_resync_exists(db, int(artist.id)):
+        raise HTTPException(
+            status_code=409,
+            detail=f"A sync for {artist.name} is already in progress. Wait for it to finish.",
         )
-        if details is not None and not isinstance(details, Mapping):
-            raise HTTPException(status_code=502, detail="TIDAL is unavailable")
-        result = _tidal_artist_out(details if isinstance(details, Mapping) else None)
-        cache.set(key, result)
-        return result
+    preview = _resync_preview(request, db, artist, settings)
+    # _resync_preview commits while waiting on TIDAL; re-lock and re-check so
+    # concurrent confirmations cannot both enqueue.
+    monitor.lock_artist(db, int(artist.id))
+    fresh_artist = db.get(Artist, artist_id, populate_existing=True)
+    if fresh_artist is None:
+        raise HTTPException(status_code=404, detail="Artist not found")
+    artist = fresh_artist
+    if resync.active_resync_exists(db, int(artist.id)):
+        raise HTTPException(
+            status_code=409,
+            detail=f"A sync for {artist.name} is already in progress. Wait for it to finish.",
+        )
+    if payload.version != preview.version:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{artist.name} changed since you opened this. "
+                "Check what will happen again."
+            ),
+        )
+    if preview.blockers:
+        raise HTTPException(status_code=409, detail=preview.blockers[0])
+    if not bool(artist.monitored):
+        approvals.request_activation(
+            db, current, artist, queue_sync=False
+        )
+    job = enqueue(
+        db,
+        "artist_resync",
+        None,
+        {"artist_id": int(artist.id), "version": str(payload.version)},
+        priority=PRIORITY["manual"],
+    )
+    extra = dict(job.extra) if isinstance(job.extra, dict) else {}
+    extra["stage"] = "cleanup"
+    extra["done_album_ids"] = []
+    extra["manifest"] = preview.manifest
+    extra["expected_version"] = payload.version
+    job.extra = extra
+    db.flush()
+    return ArtistResyncOut(id=int(job.id))

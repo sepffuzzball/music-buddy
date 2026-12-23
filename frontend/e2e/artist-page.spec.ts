@@ -557,3 +557,300 @@ test("albums outside the library snapshot still open their dialog", async ({
     .click()
   await expect(page.getByRole("dialog", { name: "Currents" })).toBeVisible()
 })
+
+/** Edits one artist's albums or policy in the simulated library. */
+async function editArtist(
+  page: Page,
+  name: string,
+  edit: {
+    policy?: string
+    monitored?: boolean
+    status?: [title: string, status: string]
+  }
+) {
+  await page.evaluate(
+    ([n, e]) => {
+      const key = "musicbuddy.demo-library"
+      const state = JSON.parse(sessionStorage.getItem(key)!) as {
+        artists: {
+          id: number
+          name: string
+          policy: string | null
+          monitored: boolean
+        }[]
+        albums: { artist_id: number; title: string; status: string }[]
+      }
+      const artist = state.artists.find((a) => a.name === n)!
+      if (e.policy) artist.policy = e.policy
+      if (e.monitored !== undefined) artist.monitored = e.monitored
+      if (e.status) {
+        const [title, status] = e.status
+        state.albums.find(
+          (a) => a.artist_id === artist.id && a.title === title
+        )!.status = status
+      }
+      sessionStorage.setItem(key, JSON.stringify(state))
+    },
+    [name, edit] as const
+  )
+}
+
+async function openResync(page: Page, name: string) {
+  await page.getByRole("button", { name: `More actions for ${name}` }).click()
+  await page.getByRole("menuitem", { name: /Re-sync from TIDAL/ }).click()
+  const dialog = page.getByRole("alertdialog", {
+    name: `Re-sync ${name} from TIDAL?`,
+  })
+  await expect(dialog).toBeVisible()
+  return dialog
+}
+
+for (const theme of ["light", "dark"] as const) {
+  test(`${theme}: an admin previews a re-sync, cancels, then confirms`, async ({
+    page,
+  }, info) => {
+    await seed(page, theme)
+    await openArtist(page, "Tame Impala")
+    const owned = section(page, "In your library")
+    await expect(owned.getByText("Currents")).toBeVisible()
+
+    const dialog = await openResync(page, "Tame Impala")
+    await expect(
+      dialog.getByText(/^1 album · 1[0-9] tracks · [\d.]+ MB$/)
+    ).toBeVisible()
+    await expect(
+      dialog.getByRole("list", { name: "Album folders" }).getByRole("listitem")
+    ).toHaveText(["Tame Impala/Currents (2015)"])
+    await expect(dialog.getByText(/for 14 days, then/)).toBeVisible()
+    // What downloads comes from the server's TIDAL check, grouped by kind.
+    await expect(
+      dialog.getByText(/^4 albums, following the “All releases” policy\.$/)
+    ).toBeVisible()
+    const releases = dialog.getByRole("region", {
+      name: "Releases to download",
+    })
+    await expect(releases.getByRole("heading", { level: 4 })).toHaveText([
+      "4 albums",
+    ])
+    await expect(releases.getByRole("listitem")).toHaveText([
+      "Innerspeaker · 2010",
+      "Lonerism · 2012",
+      "Currents · 2015",
+      "The Slow Rush · 2020",
+    ])
+    await expect(dialog.getByText(/won't come back/)).toHaveCount(0)
+    await expect(dialog.getByText(/Listening history is kept/)).toBeVisible()
+    // Already monitored: no note about starting to.
+    await expect(dialog.getByText(/also starts monitoring/)).toHaveCount(0)
+    await noHorizontalOverflow(page)
+    await page.screenshot({ path: info.outputPath("resync-dialog.png") })
+
+    // Cancel changes nothing and hands focus back to the menu button.
+    await dialog.getByRole("button", { name: "Cancel" }).click()
+    await expect(dialog).toHaveCount(0)
+    await expect(
+      page.getByRole("button", { name: "More actions for Tame Impala" })
+    ).toBeFocused()
+    await expect(owned.getByText("Currents")).toBeVisible()
+
+    const again = await openResync(page, "Tame Impala")
+    await again.getByRole("button", { name: "Re-sync 1 album" }).click()
+    await expect(again).toHaveCount(0)
+    await expect(page.getByText("Re-sync started")).toBeVisible()
+    // Currents left the library and is wanted again.
+    await expect(owned.getByText("Currents")).toHaveCount(0)
+    await expect(
+      section(page, "Missing from library").getByText("Currents")
+    ).toBeVisible()
+    await page.getByRole("button", { name: "View jobs" }).click()
+    await expect(page).toHaveURL(/\/jobs/)
+    await expect(
+      page.getByText("Re-sync Tame Impala from TIDAL").first()
+    ).toBeVisible()
+  })
+}
+
+test("re-syncing an unmonitored artist says it starts monitoring", async ({
+  page,
+}) => {
+  await seed(page)
+  await page.goto("/library")
+  await expect(heading(page, "Library")).toBeVisible()
+  await editArtist(page, "Tame Impala", { monitored: false })
+  await openArtist(page, "Tame Impala")
+  await expect(
+    page.getByRole("button", { name: "Monitor Tame Impala" })
+  ).toBeVisible()
+  const dialog = await openResync(page, "Tame Impala")
+  await expect(
+    dialog.getByText(
+      "This also starts monitoring Tame Impala, so new releases download automatically."
+    )
+  ).toBeVisible()
+  await dialog.getByRole("button", { name: "Re-sync 1 album" }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(
+    page.getByRole("button", { name: "Monitoring settings for Tame Impala" })
+  ).toBeVisible()
+})
+
+test("blockers are listed and keep Confirm disabled", async ({ page }) => {
+  await seed(page)
+  await openArtist(page, "Tame Impala")
+  await editArtist(page, "Tame Impala", { status: ["Lonerism", "downloading"] })
+  const dialog = await openResync(page, "Tame Impala")
+  const alert = dialog.getByRole("alert").filter({
+    hasText: "This can't run right now",
+  })
+  await expect(alert.getByRole("listitem")).toHaveText([
+    /A download for Tame Impala is still in progress/,
+  ])
+  await expect(
+    dialog.getByRole("button", { name: "Re-sync 1 album" })
+  ).toBeDisabled()
+})
+
+test("future-only monitoring warns and offers the policy first", async ({
+  page,
+}, info) => {
+  await seed(page, "light")
+  await openArtist(page, "Tame Impala")
+  await editArtist(page, "Tame Impala", { policy: "future" })
+  const dialog = await openResync(page, "Tame Impala")
+  // The server's lists: nothing downloads, and Currents is gone for good.
+  const gone = dialog.getByRole("alert").filter({
+    hasText: "1 album won't come back",
+  })
+  await expect(gone).toContainText(
+    "These albums aren't on TIDAL under the current policy and won't come back:"
+  )
+  await expect(
+    gone.getByRole("list", { name: "Albums that won't come back" })
+  ).toHaveText("Currents")
+  await expect(
+    dialog.getByText(/^Nothing, following the “Future releases only” policy\.$/)
+  ).toBeVisible()
+  await expect(
+    dialog.getByRole("region", { name: "Releases to download" })
+  ).toHaveCount(0)
+  await expect(
+    dialog.getByText(/only releases that came out after monitoring started/)
+  ).toBeVisible()
+  await page.screenshot({ path: info.outputPath("resync-future.png") })
+  await dialog.getByRole("button", { name: "Change monitoring" }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(
+    page.getByRole("dialog", { name: "Monitoring Tame Impala" })
+  ).toBeVisible()
+})
+
+for (const theme of ["light", "dark"] as const) {
+  test(`${theme}: a folder with other files in it blocks the re-sync`, async ({
+    page,
+  }, info) => {
+    await seed(page, theme)
+    await openArtist(page, "Caribou")
+    const dialog = await openResync(page, "Caribou")
+    const alert = dialog.getByRole("alert").filter({
+      hasText: "This can't run right now",
+    })
+    await expect(alert.getByRole("listitem")).toHaveText([
+      /^Caribou\/Suddenly \(2020\) also holds files .*liner-notes\.pdf/,
+    ])
+    await expect(
+      dialog.getByRole("button", { name: /^Re-sync \d+ albums?$/ })
+    ).toBeDisabled()
+    await noHorizontalOverflow(page)
+    await page.screenshot({ path: info.outputPath("resync-blocked.png") })
+  })
+
+  test(`${theme}: a busy TIDAL shows Try again, which recovers`, async ({
+    page,
+  }, info) => {
+    await seed(page, theme)
+    await openArtist(page, "Tame Impala")
+    await patchState(page, { tidalBlocked: true })
+    const dialog = await openResync(page, "Tame Impala")
+    await expect(
+      dialog.getByText(
+        /^TIDAL is busy right now\. Try again in about \d+ (minutes?|hours?)\.$/
+      )
+    ).toBeVisible()
+    const confirm = dialog.getByRole("button", { name: /^Re-sync/ })
+    await expect(confirm).toBeDisabled()
+    await page.screenshot({ path: info.outputPath("resync-busy.png") })
+    await patchState(page, { tidalBlocked: false })
+    await dialog.getByRole("button", { name: "Try again" }).click()
+    await expect(
+      dialog.getByRole("region", { name: "Releases to download" })
+    ).toBeVisible()
+    await expect(dialog.getByText(/TIDAL is busy/)).toHaveCount(0)
+    await expect(
+      dialog.getByRole("button", { name: "Re-sync 1 album" })
+    ).toBeEnabled()
+  })
+}
+
+test("the preview says it's checking TIDAL while it loads", async ({
+  page,
+}) => {
+  await seed(page)
+  await openArtist(page, "Tame Impala")
+  // The demo answers the preview slowly, as a server asking TIDAL would.
+  await page
+    .getByRole("button", { name: "More actions for Tame Impala" })
+    .click()
+  await page.getByRole("menuitem", { name: /Re-sync from TIDAL/ }).click()
+  await expect(
+    page.getByText("Checking TIDAL for what would download again…")
+  ).toBeVisible()
+})
+
+test("a long folder list scrolls and says how many more", async ({ page }) => {
+  await seed(page)
+  await openArtist(page, "Tame Impala")
+  await page.evaluate(() => {
+    const key = "musicbuddy.demo-library"
+    const state = JSON.parse(sessionStorage.getItem(key)!) as {
+      nextId: number
+      artists: { id: number; name: string }[]
+      albums: Record<string, unknown>[]
+    }
+    const artist = state.artists.find((a) => a.name === "Tame Impala")!
+    for (let i = 0; i < 55; i++) {
+      state.albums.push({
+        id: state.nextId++,
+        title: `Live at a very long venue name number ${i} in a far city`,
+        artist: artist.name,
+        artist_id: artist.id,
+        tidal_id: null,
+        cover: null,
+        date: "2001-01-01",
+        kind: "LIVE",
+        status: "present",
+        tracks: 9,
+        quality: "LOSSLESS",
+      })
+    }
+    sessionStorage.setItem(key, JSON.stringify(state))
+  })
+  const dialog = await openResync(page, "Tame Impala")
+  const folders = dialog.getByRole("list", { name: "Album folders" })
+  await expect(folders.getByRole("listitem")).toHaveCount(50)
+  await expect(dialog.getByText("and 6 more folders")).toBeVisible()
+  const box = await folders.evaluate((el) => ({
+    scroll: el.scrollHeight > el.clientHeight,
+    wide: el.scrollWidth > el.clientWidth,
+  }))
+  expect(box).toEqual({ scroll: true, wide: false })
+  await noHorizontalOverflow(page)
+})
+
+test("members don't see Re-sync", async ({ page }) => {
+  await seed(page, "dark", 2)
+  await openArtist(page, "Tame Impala")
+  await expect(
+    page.getByRole("button", { name: /More actions for/ })
+  ).toHaveCount(0)
+  await expect(page.getByText(/Re-sync/)).toHaveCount(0)
+})

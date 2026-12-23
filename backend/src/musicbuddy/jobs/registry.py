@@ -22,6 +22,7 @@ PRIORITY = {
 DOWNLOAD_KINDS = frozenset({"download"})
 
 _LIBRARY_KINDS = frozenset({"import", "download"})
+_RESYNC_KINDS = frozenset({"artist_resync"})
 _MONITOR_KINDS = frozenset(
     {
         "release_check",
@@ -50,6 +51,8 @@ def handler_for(kind: str) -> Callable[[Session, Job, Settings], None]:
     normalized = str(kind or "").strip().lower()
     if normalized in _LIBRARY_KINDS:
         module_name = "musicbuddy.jobs.library"
+    elif normalized in _RESYNC_KINDS:
+        module_name = "musicbuddy.jobs.resync"
     elif normalized in _MONITOR_KINDS:
         module_name = "musicbuddy.jobs.monitor"
     elif normalized in _LISTENING_KINDS:

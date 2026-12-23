@@ -188,9 +188,9 @@ def test_readiness_reports_503_for_unmigrated_or_unreachable_database(
     settings = settings_factory(database_url=fresh_db_url)
     app = create_app(settings)
     assert app.state.engine is not None
-    # Replace the engine with one pointing at an unreachable port.
+    # Replace the readiness engine with one pointing at an unreachable port.
     bad_engine = create_engine_from_url("postgresql://localhost:1/unreachable")
-    app.state.engine = bad_engine
+    app.state.readiness_engine = bad_engine
     try:
         with TestClient(app) as client:
             response = client.get("/readyz")

@@ -13,7 +13,7 @@ import os
 import stat
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -837,7 +837,13 @@ def _remove_entry(recycle_fd: int, name: str, info: os.stat_result) -> None:
         os.unlink(name, dir_fd=recycle_fd)
 
 
-def purge(library_path: Path, days: int, *, now: datetime | None = None) -> int:
+def purge(
+    library_path: Path,
+    days: int,
+    *,
+    now: datetime | None = None,
+    keep: Callable[[dict[str, Any]], bool] | None = None,
+) -> int:
     """Delete recycle entries whose manifest time is older than ``days``."""
     root = _absolute(Path(library_path))
     moment = _utc(now)
@@ -851,14 +857,19 @@ def purge(library_path: Path, days: int, *, now: datetime | None = None) -> int:
         try:
             with _exclusive_lock(recycle_fd):
                 _reconcile_locked(root_fd, recycle_fd)
-                return _purge_locked(recycle_fd, cutoff)
+                return _purge_locked(recycle_fd, cutoff, keep=keep)
         finally:
             os.close(recycle_fd)
     finally:
         os.close(root_fd)
 
 
-def _purge_locked(recycle_fd: int, cutoff: datetime) -> int:
+def _purge_locked(
+    recycle_fd: int,
+    cutoff: datetime,
+    *,
+    keep: Callable[[dict[str, Any]], bool] | None = None,
+) -> int:
     names = sorted(os.listdir(recycle_fd))
     manifest_names: set[str] = set()
     name_set = set(names)
@@ -884,6 +895,8 @@ def _purge_locked(recycle_fd: int, cutoff: datetime) -> int:
             missing_manifests += 1
             continue
         if recycled_at >= cutoff:
+            continue
+        if keep is not None and keep(payload):
             continue
         try:
             _remove_entry(recycle_fd, name, info)

@@ -17,6 +17,7 @@ import {
   type LibraryAlbum,
 } from "@/api"
 import { AlbumArt } from "@/components/album-art"
+import { ArtistResync } from "@/components/artist-resync"
 import { useAppUI } from "@/components/app-ui"
 import {
   CatalogAlbumRow,
@@ -692,6 +693,14 @@ function ArtistLoaded({ detail }: { detail: ArtistDetail }) {
   const { artist } = detail
   const tidal = useTidalState(artist.id, artist.tidal_id)
   const tidalUrl = tidal.kind === "ready" ? tidal.data.tidal_url : null
+  const admin = useCurrentUser().role === "admin"
+  const target = {
+    id: artist.id,
+    name: artist.name,
+    monitored: artist.monitored,
+    policy: artist.policy,
+    releaseTypes: artist.release_types,
+  }
   const stats = [
     plural(artist.albums, "album") + " in your library",
     detail.missing.length ? `${detail.missing.length} missing` : null,
@@ -711,15 +720,7 @@ function ArtistLoaded({ detail }: { detail: ArtistDetail }) {
         <BackLink />
         <PageHeader title={artist.name} description={stats}>
           <div className="flex flex-wrap items-center gap-2">
-            <MonitorControl
-              artist={{
-                id: artist.id,
-                name: artist.name,
-                monitored: artist.monitored,
-                policy: artist.policy,
-                releaseTypes: artist.release_types,
-              }}
-            />
+            <MonitorControl artist={target} />
             {tidalUrl && (
               <Button variant="outline" size="sm" asChild>
                 <a href={tidalUrl} target="_blank" rel="noreferrer noopener">
@@ -729,6 +730,7 @@ function ArtistLoaded({ detail }: { detail: ArtistDetail }) {
                 </a>
               </Button>
             )}
+            {admin && <ArtistResync artist={target} />}
           </div>
         </PageHeader>
       </div>

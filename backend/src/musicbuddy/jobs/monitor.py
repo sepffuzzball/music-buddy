@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -80,16 +81,20 @@ def _close_provider(provider: Any) -> None:
             pass
 
 
-def _artist_lock_key(artist_id: int) -> int:
+def artist_lock_key(artist_id: int) -> int:
     digest = hashlib.sha256(f"artist:{artist_id}".encode()).digest()
     return int.from_bytes(digest[:8], "big", signed=True)
 
 
-def _lock_artist(db: Session, artist_id: int) -> None:
+def lock_artist(db: Session, artist_id: int) -> None:
     db.execute(
         text("SELECT pg_advisory_xact_lock(:key)"),
-        {"key": _artist_lock_key(artist_id)},
+        {"key": artist_lock_key(artist_id)},
     )
+
+
+_artist_lock_key = artist_lock_key
+_lock_artist = lock_artist
 
 
 def _fresh_artist(db: Session, artist_id: int) -> Artist | None:
@@ -554,28 +559,40 @@ def _find_album_for_discography(
     return None
 
 
-def _handle_discography_sync(
+@dataclass
+class DiscographySyncResult:
+    """Counts from one discography sync, recorded on resync jobs."""
+
+    albums: int = 0
+    queued: int = 0
+    skipped: int = 0
+    available: int = 0
+    downloaded: int = 0
+    superseded: int = 0
+    announced: int = 0
+
+
+def run_discography_sync(
     db: Session,
     job: Job,
     settings: Settings,
-    payload: dict[str, Any],
-) -> None:
-    raw_artist = payload.get("artist_id")
-    if isinstance(raw_artist, bool) or not isinstance(raw_artist, int):
-        try:
-            artist_id = int(str(raw_artist))
-        except (TypeError, ValueError):
-            raise MonitorJobError("discography_sync requires payload.artist_id") from None
-    else:
-        artist_id = raw_artist
+    artist_id: int,
+    *,
+    force_download: bool = False,
+    use_artist_owner: bool = True,
+    download_user_id: int | None = None,
+) -> DiscographySyncResult:
+    """Reconcile one monitored artist's discography and queue downloads."""
+    result = DiscographySyncResult()
     _lock_artist(db, artist_id)
     artist = _fresh_artist(db, artist_id)
     if artist is None or not artist.monitored:
-        return
+        return result
     app = load_app_settings(db)
     now = utcnow()
     today = now.date()
     source = source_for(db, settings)
+    owner_id = artist.owner_id if use_artist_owner else download_user_id
     try:
         tidal_artist_id = artist.tidal_id
         if not tidal_artist_id:
@@ -636,7 +653,8 @@ def _handle_discography_sync(
                             tidal_artist_id = candidate_id
                             artist.tidal_id = candidate_id
         if not tidal_artist_id:
-            return
+            return result
+
         def _page_checkpoint() -> None:
             _heartbeat(db, job)
             _lock_artist(db, artist_id)
@@ -660,6 +678,7 @@ def _handle_discography_sync(
                 continue
             if release_date is not None and release_date > today:
                 continue
+            result.albums += 1
             summary_mbid_raw = summary.get("mbid")
             summary_mbid = summary_mbid_raw if isinstance(summary_mbid_raw, str) else None
             release = _find_release(
@@ -679,6 +698,7 @@ def _handle_discography_sync(
                     kind=kind,
                     release_date=release_date,
                 )
+                result.announced += 1
                 continue
             album = _find_album_for_discography(db, artist, tidal_id, title, kind)
             missing = False
@@ -711,7 +731,7 @@ def _handle_discography_sync(
                     album.kind = kind
                 _set_album_cover(db, album, summary.get("cover"))
             covered = False
-            should_download = bool(app.auto_download and missing)
+            should_download = bool((app.auto_download or force_download) and missing)
             if should_download and kind == "single":
                 covered = _single_is_covered(db, source, artist.id, tidal_id)
             queued_job: Job | None = None
@@ -719,19 +739,24 @@ def _handle_discography_sync(
                 queued_job = enqueue(
                     db,
                     "download",
-                    artist.owner_id,
+                    owner_id,
                     {"tidal_id": tidal_id},
                     priority=PRIORITY["backfill"],
                 )
                 status = "queued"
+                result.queued += 1
             elif missing and covered:
                 status = "skipped"
+                result.skipped += 1
             elif album.status == "owned":
                 status = "downloaded"
+                result.downloaded += 1
             elif album.status == "superseded":
                 status = "superseded"
+                result.superseded += 1
             else:
                 status = "available"
+                result.available += 1
             created_release = False
             if release is None:
                 release, created_release = _insert_release(
@@ -795,6 +820,24 @@ def _handle_discography_sync(
                 )
     finally:
         _close_provider(source)
+    return result
+
+
+def _handle_discography_sync(
+    db: Session,
+    job: Job,
+    settings: Settings,
+    payload: dict[str, Any],
+) -> None:
+    raw_artist = payload.get("artist_id")
+    if isinstance(raw_artist, bool) or not isinstance(raw_artist, int):
+        try:
+            artist_id = int(str(raw_artist))
+        except (TypeError, ValueError):
+            raise MonitorJobError("discography_sync requires payload.artist_id") from None
+    else:
+        artist_id = raw_artist
+    run_discography_sync(db, job, settings, artist_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1216,7 +1259,28 @@ def handle(db: Session, job: Job, settings: Settings) -> None:
         _handle_availability_check(db, job, settings, payload)
     elif kind == "recycle_purge":
         app = load_app_settings(db)
-        recycle.purge(Path(settings.library_path), app.recycle_days)
+        active_resync_ids = {
+            int(job_id)
+            for job_id in db.scalars(
+                select(Job.id).where(
+                    Job.kind == "artist_resync",
+                    Job.status.notin_(("done", "failed", "cancelled")),
+                )
+            ).all()
+        }
+        active_prefixes = tuple(
+            f"resync:{job_id}:" for job_id in sorted(active_resync_ids)
+        )
+
+        def _keep_active_resync_manifest(manifest: dict[str, Any]) -> bool:
+            op_id = manifest.get("op_id")
+            return isinstance(op_id, str) and op_id.startswith(active_prefixes)
+
+        recycle.purge(
+            Path(settings.library_path),
+            app.recycle_days,
+            keep=_keep_active_resync_manifest if active_prefixes else None,
+        )
     elif kind == "link_health":
         _handle_link_health(db, settings)
     else:

@@ -12,6 +12,7 @@ from typing import Any, Literal, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 from python_multipart.exceptions import MultipartParseError
@@ -314,13 +315,20 @@ async def get_now_playing_cover(
     )
     if not settings.plex_url.strip() or provider is None:
         raise HTTPException(status_code=404, detail="Artwork not available")
-    row = db.get(NowPlaying, now_playing_id)
-    if row is None:
-        raise HTTPException(status_code=404, detail="Now playing not found")
-    path = plex_image_path(row.cover or "", settings.plex_url)
+    def load_cover() -> str:
+        factory = request.app.state.session_factory
+        if factory is None:
+            raise RuntimeError("Database is not configured")
+        with factory() as session:
+            row = session.get(NowPlaying, now_playing_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail="Now playing not found")
+            return row.cover or ""
+
+    cover = await anyio.to_thread.run_sync(load_cover)
+    path = plex_image_path(cover, settings.plex_url)
     if path is None:
         raise HTTPException(status_code=404, detail="Artwork not available")
-    db.close()
     cache = _cover_cache(request)
     image = cache.get(path)
     if image is None:
@@ -480,6 +488,17 @@ async def _stream_import_upload(
     request_bytes = 0
     max_request_bytes = IMPORT_MAX_BYTES + IMPORT_MULTIPART_OVERHEAD
     ok = False
+
+    def cleanup() -> None:
+        nonlocal handle
+        if handle is not None and not handle.closed:
+            handle.close()
+        if not ok and part_path is not None:
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     try:
         try:
             parser = MultipartParser(boundary, cast(Any, callbacks))
@@ -488,8 +507,8 @@ async def _stream_import_upload(
                     request_bytes += len(chunk)
                     if request_bytes > max_request_bytes:
                         raise _UploadTooLarge
-                    parser.write(chunk)
-            parser.finalize()
+                    await anyio.to_thread.run_sync(parser.write, chunk)
+            await anyio.to_thread.run_sync(parser.finalize)
         except _UploadTooLarge as exc:
             raise HTTPException(
                 status_code=413, detail="That file is over 200 MiB"
@@ -502,13 +521,7 @@ async def _stream_import_upload(
             ) from exc
         ok = True
     finally:
-        if handle is not None and not handle.closed:
-            handle.close()
-        if not ok and part_path is not None:
-            try:
-                part_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        await anyio.to_thread.run_sync(cleanup)
     if part_path is None:
         raise HTTPException(status_code=422, detail="file is required")
     return (
@@ -538,36 +551,60 @@ async def import_listens(
     ):
         raise HTTPException(status_code=413, detail="That file is over 200 MiB")
     directory = Path(settings.staging_path) / "imports"
-    directory.mkdir(parents=True, exist_ok=True)
+    await anyio.to_thread.run_sync(
+        lambda: directory.mkdir(parents=True, exist_ok=True)
+    )
     part_path, filename, import_format, total = await _stream_import_upload(
         request, directory
     )
-    if import_format not in IMPORT_ALLOWED_FORMATS:
+
+    def remove_part() -> None:
         part_path.unlink(missing_ok=True)
+
+    if import_format not in IMPORT_ALLOWED_FORMATS:
+        await anyio.to_thread.run_sync(remove_part)
         raise HTTPException(
             status_code=422,
             detail="format must be listenbrainz_zip or lastfm_csv",
         )
     if total == 0:
-        part_path.unlink(missing_ok=True)
+        await anyio.to_thread.run_sync(remove_part)
         raise HTTPException(status_code=422, detail="That file is empty")
     suffix = Path(filename).suffix.lower()
     if suffix not in (".zip", ".json", ".jsonl", ".csv"):
         suffix = ".zip" if import_format == "listenbrainz_zip" else ".csv"
     destination = part_path.with_suffix(suffix)
-    part_path.replace(destination)
+    await anyio.to_thread.run_sync(
+        lambda: part_path.replace(destination)
+    )
 
+    user_id = int(current.id)
     payload: dict[str, Any] = {
         "path": str(destination),
-        "user_id": int(current.id),
+        "user_id": user_id,
         "format": import_format,
     }
+
+    def create_job() -> int:
+        factory = request.app.state.session_factory
+        if factory is None:
+            raise RuntimeError("Database is not configured")
+        with factory() as session:
+            job = enqueue(
+                session, "listen_import", user_id, payload
+            )
+            job_id = int(job.id)
+            session.commit()
+            return job_id
+
     try:
-        job = enqueue(db, "listen_import", int(current.id), payload)
+        job_id = await anyio.to_thread.run_sync(create_job)
     except Exception:
-        destination.unlink(missing_ok=True)
+        await anyio.to_thread.run_sync(
+            lambda: destination.unlink(missing_ok=True)
+        )
         raise
-    return ImportOut(id=int(job.id))
+    return ImportOut(id=job_id)
 
 
 __all__ = ["IMPORT_MAX_BYTES", "router"]

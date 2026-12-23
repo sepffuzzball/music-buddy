@@ -13,6 +13,7 @@ import type {
   ArtistDetail,
   ArtistListing,
   ArtistMonitoring,
+  ArtistResyncPreview,
   ArtistTidal,
   ArtistUpcoming,
   CalendarRelease,
@@ -673,6 +674,12 @@ export interface LibrarySimState {
   discovery: DiscoverySimState
   /** M5: tag differences and duplicates waiting for an admin. */
   metaReview: ReviewSimState
+  /**
+   * When monitoring started, by artist id ("future" policies only take
+   * releases after it). Optional so older saved state still loads; artists
+   * monitored before it was kept count from DEMO_MONITOR_START.
+   */
+  monitoredSince?: Record<string, string>
 }
 
 /** A calendar release plus who in the household follows the artist. */
@@ -1784,21 +1791,163 @@ const ADMIN_IDS = [1]
 
 /** Monitoring an artist fills Wanted from their TIDAL catalog, per policy. */
 function fillWanted(state: LibrarySimState, artist: LibraryArtist) {
-  if (!artist.tidal_id || artist.policy === "future") return
-  const types = artist.release_types ?? DEFAULT_RELEASE_TYPES
-  for (const entry of demoCatalog.albums) {
-    if (entry.artist_id !== artist.tidal_id) continue
-    const kind = entry.kind.toLowerCase() as ApiReleaseType
-    if (!types.includes(kind)) continue
-    if (artist.policy === "albums" && kind !== "album") continue
-    if (artist.policy === "albums_eps" && !["album", "ep"].includes(kind))
-      continue
+  for (const entry of policyCatalog(state, artist)) {
     if (state.albums.some((a) => a.tidal_id === entry.id)) continue
     state.albums.push({
       ...albumFromCatalog(entry, "wanted"),
       id: state.nextId++,
       artist_id: artist.id,
     })
+  }
+}
+
+/** Artists monitored before the demo kept start times count from here. */
+export const DEMO_MONITOR_START = "2025-06-01"
+
+/** Records that monitoring starts now, unless it was already on. */
+function startMonitoring(state: LibrarySimState, artist: LibraryArtist) {
+  if (artist.monitored) return
+  state.monitoredSince = {
+    ...state.monitoredSince,
+    [artist.id]: new Date().toISOString(),
+  }
+}
+
+const monitoredSince = (state: LibrarySimState, artist: LibraryArtist) =>
+  state.monitoredSince?.[artist.id] ?? DEMO_MONITOR_START
+
+/**
+ * The artist's TIDAL releases their monitoring takes, by the server's
+ * rules: "albums" only albums and "albums_eps" albums and EPs (both
+ * ignore release types); "all" the kinds in release types; "future" those
+ * kinds released after monitoring started. Nothing dated after today.
+ */
+function policyCatalog(state: LibrarySimState, artist: LibraryArtist) {
+  if (!artist.tidal_id) return []
+  const types: string[] = artist.release_types ?? DEFAULT_RELEASE_TYPES
+  const today = dayISO(new Date())
+  const since = monitoredSince(state, artist)
+  return demoCatalog.albums.filter((entry) => {
+    if (entry.artist_id !== artist.tidal_id) return false
+    if (entry.date && entry.date > today) return false
+    const kind = entry.kind.toLowerCase()
+    switch (artist.policy) {
+      case "albums":
+        return kind === "album"
+      case "albums_eps":
+        return kind === "album" || kind === "ep"
+      case "future":
+        return types.includes(kind) && !!entry.date && entry.date > since
+      default:
+        return types.includes(kind)
+    }
+  })
+}
+
+/** Folder of an owned album under the library root, as on disk. */
+const albumFolder = (a: LibraryAlbum) => {
+  const part = (s: string) => s.replace(/[/\\]/g, "_")
+  const year = a.date ? ` (${a.date.slice(0, 4)})` : ""
+  return `${part(a.artist)}/${part(a.title)}${year}`
+}
+
+/** Album folders with files the library doesn't know (re-sync blocker). */
+export const DEMO_EXTRA_FILES: Record<string, string[]> = {
+  "Caribou/Suddenly (2020)": ["liner-notes.pdf", "Thumbs.db"],
+}
+
+/** About 35 MB a lossless track, so the demo has sizes to show. */
+const DEMO_TRACK_BYTES = 35_000_000
+
+/**
+ * GET /api/artists/{id}/resync: the artist's owned albums go to recycle and
+ * download again from TIDAL under their monitoring. The version changes
+ * with anything the preview shows, so a stale confirm answers 409.
+ */
+export function resyncPreview(
+  state: LibrarySimState,
+  artist: LibraryArtist
+): ArtistResyncPreview {
+  const owned = state.albums
+    .filter((a) => a.artist_id === artist.id && !NOT_OWNED.has(a.status))
+    .sort(
+      (a, b) =>
+        (a.date ?? "").localeCompare(b.date ?? "") ||
+        a.title.localeCompare(b.title)
+    )
+  const tracks = owned.reduce((n, a) => n + a.tracks, 0)
+  const blockers: string[] = []
+  if (!artist.tidal_id) {
+    blockers.push(
+      `${artist.name} isn't matched to a TIDAL artist, so nothing could download again.`
+    )
+  }
+  if (!state.tidal.download) {
+    blockers.push(
+      "Link the shared TIDAL download account in Settings before re-syncing."
+    )
+  }
+  if (
+    state.albums.some(
+      (a) => a.artist_id === artist.id && IN_FLIGHT.has(a.status)
+    )
+  ) {
+    blockers.push(
+      `A download for ${artist.name} is still in progress. Wait for it to finish.`
+    )
+  }
+  if (!owned.length) {
+    blockers.push(`Nothing by ${artist.name} is in the library to re-sync.`)
+  }
+  for (const a of owned) {
+    const extra = DEMO_EXTRA_FILES[albumFolder(a)]
+    if (!extra?.length) continue
+    blockers.push(
+      `${albumFolder(a)} also holds files that aren't part of the album (${extra.join(", ")}). Move or delete them first so they aren't recycled with it.`
+    )
+  }
+  const policy = artist.policy ?? "all"
+  const release_types = [...(artist.release_types ?? DEFAULT_RELEASE_TYPES)]
+  const will_download = policyCatalog(state, artist)
+    .sort(
+      (a, b) =>
+        (a.date ?? "").localeCompare(b.date ?? "") ||
+        a.title.localeCompare(b.title)
+    )
+    .map((e) => ({
+      tidal_id: e.id,
+      title: e.title,
+      kind: e.kind.toLowerCase(),
+      release_date: e.date,
+    }))
+  const coming = new Set(will_download.map((d) => d.tidal_id))
+  const not_returning = owned
+    .filter((a) => !a.tidal_id || !coming.has(a.tidal_id))
+    .map((a) => ({ id: a.id, title: a.title }))
+  let hash = 0x811c9dc5
+  const key = JSON.stringify([
+    artist.id,
+    owned.map((a) => [a.id, a.status, a.tracks]),
+    policy,
+    release_types,
+    blockers,
+    [...coming],
+  ])
+  for (const ch of key) {
+    hash = Math.imul(hash ^ ch.charCodeAt(0), 0x01000193) >>> 0
+  }
+  return {
+    albums: owned.length,
+    tracks,
+    // Unknown when an album has no track count, as for a fresh scan.
+    bytes: owned.some((a) => !a.tracks) ? null : tracks * DEMO_TRACK_BYTES,
+    paths: owned.slice(0, 50).map(albumFolder),
+    blockers,
+    will_download,
+    not_returning,
+    policy,
+    release_types,
+    version: `resync-${hash.toString(16)}`,
   }
 }
 
@@ -2124,6 +2273,7 @@ function handleMonitoring(
         body: { id: approval.id, status: "pending_approval" },
       }
     }
+    if (turningOn) startMonitoring(state, artist)
     if (typeof body.monitored === "boolean") artist.monitored = body.monitored
     if (typeof body.policy === "string") artist.policy = body.policy
     if (Array.isArray(body.release_types)) {
@@ -2389,6 +2539,7 @@ function handleMonitoring(
       }
       // A same-name library artist linked on request gets its TIDAL id now.
       if (t.tidal_id !== null) artist.tidal_id ??= t.tidal_id
+      startMonitoring(state, artist)
       artist.monitored = true
       if (t.policy) artist.policy = t.policy
       if (t.release_types?.length) artist.release_types = [...t.release_types]
@@ -2507,6 +2658,8 @@ class SimError extends Error {
   readonly status: number
   /** Sent next to `detail`, like the server's discovery 409s. */
   readonly code: string | undefined
+  /** Sent as Retry-After (seconds), like the server's 503s. */
+  retryAfter: number | undefined
   constructor(status: number, detail: string, code?: string) {
     super(detail)
     this.status = status
@@ -2620,6 +2773,8 @@ function isAdminOnly(
   }
   // Review files (paths on disk) are admin only, reads included.
   if (pathname.startsWith("/api/library/review/")) return true
+  // So are re-syncs: the preview lists folders on disk.
+  if (/^\/api\/artists\/\d+\/resync$/.test(pathname)) return true
   if (method === "GET") return false
   return (
     pathname === "/api/library/import" ||
@@ -2809,6 +2964,71 @@ function handleLibrary(
       )
     }
     return { status: 200, body: artistTidal(artist) }
+  }
+
+  if ((m = route.match(/^GET \/api\/artists\/(\d+)\/resync$/))) {
+    const artist = state.artists.find((a) => a.id === Number(m![1]))
+    if (!artist) throw new SimError(404, "Artist not found")
+    // The server asks TIDAL for the catalog, so a rate limit shows here.
+    const tidal = state.providers.find((p) => p.provider === "tidal")
+    const until = tidal?.blocked_until
+      ? new Date(tidal.blocked_until).getTime()
+      : 0
+    if (artist.tidal_id && until > Date.now()) {
+      const error = new SimError(
+        503,
+        "TIDAL is busy right now. Try again in a little while."
+      )
+      error.retryAfter = Math.ceil((until - Date.now()) / 1000)
+      throw error
+    }
+    return { status: 200, body: resyncPreview(state, artist) }
+  }
+  if ((m = route.match(/^POST \/api\/artists\/(\d+)\/resync$/))) {
+    const artist = state.artists.find((a) => a.id === Number(m![1]))
+    if (!artist) throw new SimError(404, "Artist not found")
+    if (typeof body.version !== "string" || !body.version) {
+      throw new SimError(422, "version is required")
+    }
+    const preview = resyncPreview(state, artist)
+    if (body.version !== preview.version) {
+      throw new SimError(
+        409,
+        `${artist.name} changed since you opened this. Check what will happen again.`
+      )
+    }
+    if (preview.blockers.length) throw new SimError(409, preview.blockers[0]!)
+    // Like the server: an admin's re-sync also monitors the artist, on the
+    // policy and release types the preview showed.
+    startMonitoring(state, artist)
+    artist.monitored = true
+    artist.policy = preview.policy ?? "all"
+    artist.release_types = preview.release_types as ApiReleaseType[]
+    // Owned albums leave the library (to recycle); the ones in will_download
+    // are wanted again, the rest (not_returning) are gone.
+    const coming = new Set(preview.will_download.map((d) => d.tidal_id))
+    const back = new Set<number>()
+    for (const a of state.albums) {
+      if (a.artist_id !== artist.id || NOT_OWNED.has(a.status)) continue
+      if (a.tidal_id && coming.has(a.tidal_id)) {
+        a.status = "wanted"
+        back.add(a.id)
+      }
+    }
+    state.albums = state.albums.filter(
+      (a) =>
+        a.artist_id !== artist.id || back.has(a.id) || NOT_OWNED.has(a.status)
+    )
+    fillWanted(state, artist)
+    const job = addJob(state, {
+      user_id: userId ?? SEED_OWNER,
+      kind: "artist_resync",
+      title: `Re-sync ${artist.name} from TIDAL`,
+      status: "queued",
+      progress: 0,
+      created_at: new Date().toISOString(),
+    })
+    return { status: 202, body: { id: job.id } }
   }
 
   if (route === "GET /api/library") {
@@ -3003,6 +3223,7 @@ function handleLibrary(
       state.artists.push(artist)
     }
     artist.tidal_id ??= tidalId
+    startMonitoring(state, artist)
     artist.monitored = true
     if (policy) artist.policy = policy
     if (releaseTypes) artist.release_types = releaseTypes
@@ -3443,9 +3664,15 @@ export function createLibraryTransport(options: {
 
   return async (path, init) => {
     const method = (init.method ?? "GET").toUpperCase()
-    if (method !== "GET" && options.latencyMs) {
-      await new Promise((r) => setTimeout(r, options.latencyMs))
-    }
+    // The re-sync preview asks TIDAL on the server, so it is slower still.
+    const asksTidal =
+      method === "GET" && /^\/api\/artists\/\d+\/resync(\?|$)/.test(path)
+    const wait = asksTidal
+      ? (options.latencyMs ?? 0) * 3
+      : method !== "GET"
+        ? (options.latencyMs ?? 0)
+        : 0
+    if (wait) await new Promise((r) => setTimeout(r, wait))
     const state = load()
     let body: Record<string, unknown> = {}
     try {
@@ -3478,12 +3705,16 @@ export function createLibraryTransport(options: {
       return json(result.status, result.body)
     } catch (error) {
       if (error instanceof SimError) {
-        return json(
+        const res = json(
           error.status,
           error.code
             ? { detail: error.message, code: error.code }
             : { detail: error.message }
         )
+        if (error.retryAfter !== undefined) {
+          res.headers.set("Retry-After", String(error.retryAfter))
+        }
+        return res
       }
       if (error instanceof SimValidation) {
         return json(422, { detail: error.issues })

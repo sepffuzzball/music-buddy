@@ -42,6 +42,7 @@ router = APIRouter()
 PENDING_TTL_SECONDS = 10 * 60
 LINK_KIND_PERSONAL = "personal"
 LINK_KIND_DOWNLOAD = "download"
+WEB_SOURCE_MAX_WAIT_SECONDS = 5.0
 
 
 class TidalStatusOut(BaseModel):
@@ -91,8 +92,12 @@ def _configured(settings: Settings) -> bool:
     return bool(settings.tidal_client_id and settings.tidal_client_secret)
 
 
-def source_for(db: Session, settings: Settings) -> Any:
-    return tidal_provider.source_for(db, settings)
+def source_for(
+    db: Session,
+    settings: Settings,
+    max_wait: float | None = None,
+) -> Any:
+    return tidal_provider.source_for(db, settings, max_wait=max_wait)
 
 
 def begin_download_pkce(session_factory: Any = None) -> dict[str, str]:
@@ -273,7 +278,13 @@ def _paused_http(exc: ProviderBlocked) -> HTTPException:
     )
 
 
-def _source_provider(request: Request, db: Session, settings: Settings) -> Any:
+def _source_provider(
+    request: Request,
+    db: Session,
+    settings: Settings,
+    *,
+    max_wait: float | None = None,
+) -> Any:
     override = getattr(request.app.state, "tidal_source_factory", None)
     if override is None:
         override = getattr(request.app.state, "tidal_source_provider", None)
@@ -285,7 +296,7 @@ def _source_provider(request: Request, db: Session, settings: Settings) -> Any:
                 raise _paused_http(exc) from exc
         return override
     try:
-        return source_for(db, settings)
+        return source_for(db, settings, max_wait=max_wait)
     except TidalNotLinkedError as exc:
         raise HTTPException(
             status_code=400, detail="TIDAL download account is not linked"
@@ -525,7 +536,10 @@ def catalog_search(
     if not q.strip():
         return CatalogOut(artists=[], albums=[])
     settings = _settings(request)
-    provider = _source_provider(request, db, settings)
+    provider = _source_provider(
+        request, db, settings, max_wait=WEB_SOURCE_MAX_WAIT_SECONDS
+    )
+    db.close()
     data = _provider_operation(lambda: provider.search(q))
     if not isinstance(data, Mapping):
         raise HTTPException(status_code=502, detail="TIDAL is unavailable")
@@ -545,7 +559,10 @@ def catalog_artist_albums(
     _current: User = Depends(access.user),
 ) -> list[CatalogAlbumOut]:
     settings = _settings(request)
-    provider = _source_provider(request, db, settings)
+    provider = _source_provider(
+        request, db, settings, max_wait=WEB_SOURCE_MAX_WAIT_SECONDS
+    )
+    db.close()
     rows = _provider_operation(lambda: provider.discography(artist_id))
     if not isinstance(rows, list):
         raise HTTPException(status_code=502, detail="TIDAL is unavailable")

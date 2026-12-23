@@ -9,9 +9,10 @@ from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from urllib.parse import quote, urlencode, urlsplit
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from sqlalchemy import delete, select, text, update
@@ -106,6 +107,13 @@ def db_session(request: Request) -> Iterator[Session]:
         raise RuntimeError("Database is not configured")
     with factory() as session:
         yield session
+
+
+def _request_session_factory(request: Request) -> Any:
+    factory = request.app.state.session_factory
+    if factory is None:
+        raise RuntimeError("Database is not configured")
+    return factory
 
 
 def _client_host(request: Request) -> str:
@@ -538,7 +546,11 @@ def bootstrap_login(request: Request, response: Response, payload: BootstrapIn) 
 )
 async def start_plex(request: Request, response: Response) -> PlexAuthOut:
     settings = _settings(request)
-    enforce_rate_limit(request, "plex_pin")
+
+    def rate_limit() -> None:
+        enforce_rate_limit(request, "plex_pin")
+
+    await anyio.to_thread.run_sync(rate_limit)
     if settings.demo_mode:
         return PlexAuthOut(url="/")
     provider = request.app.state.plex_provider
@@ -564,16 +576,22 @@ async def start_plex(request: Request, response: Response) -> PlexAuthOut:
     url = f"https://app.plex.tv/auth#?{query}"
 
     if not settings.demo_mode:
-        with db_session(request) as db:
-            db.add(
-                PlexAuthState(
-                    state_hash=hash_token(state_token),
-                    pin_id=pin.pin_id,
-                    client_identifier=client_identifier,
-                    expires_at=utcnow() + timedelta(seconds=PLEX_STATE_TTL_SECONDS),
+        pin_id = int(pin.pin_id)
+
+        def store_state() -> None:
+            with _request_session_factory(request)() as db:
+                db.add(
+                    PlexAuthState(
+                        state_hash=hash_token(state_token),
+                        pin_id=pin_id,
+                        client_identifier=client_identifier,
+                        expires_at=utcnow()
+                        + timedelta(seconds=PLEX_STATE_TTL_SECONDS),
+                    )
                 )
-            )
-            db.commit()
+                db.commit()
+
+        await anyio.to_thread.run_sync(store_state)
 
     _set_cookie(
         response,
@@ -588,7 +606,11 @@ async def start_plex(request: Request, response: Response) -> PlexAuthOut:
 @router.get("/auth/plex/callback")
 async def plex_callback(request: Request) -> Response:
     settings = _settings(request)
-    enforce_rate_limit(request, "plex_callback")
+
+    def rate_limit() -> None:
+        enforce_rate_limit(request, "plex_callback")
+
+    await anyio.to_thread.run_sync(rate_limit)
 
     if settings.demo_mode:
         response = RedirectResponse(url="/", status_code=302)
@@ -600,23 +622,28 @@ async def plex_callback(request: Request) -> Response:
     if not state or not cookie_state or not hmac.compare_digest(state, cookie_state):
         raise HTTPException(status_code=400, detail="Invalid auth state")
 
-    with db_session(request) as db:
-        now = utcnow()
-        consumed = db.execute(
-            update(PlexAuthState)
-            .where(
-                PlexAuthState.state_hash == hash_token(state),
-                PlexAuthState.consumed_at.is_(None),
-                PlexAuthState.expires_at > now,
-            )
-            .values(consumed_at=now)
-            .returning(PlexAuthState.pin_id, PlexAuthState.client_identifier)
-        ).first()
-        if consumed is None:
-            db.rollback()
-            raise HTTPException(status_code=400, detail="Invalid or expired auth state")
-        db.commit()
-        pin_id, client_identifier = int(consumed[0]), str(consumed[1])
+    def consume_state() -> tuple[int, str]:
+        with _request_session_factory(request)() as db:
+            now = utcnow()
+            consumed = db.execute(
+                update(PlexAuthState)
+                .where(
+                    PlexAuthState.state_hash == hash_token(state),
+                    PlexAuthState.consumed_at.is_(None),
+                    PlexAuthState.expires_at > now,
+                )
+                .values(consumed_at=now)
+                .returning(PlexAuthState.pin_id, PlexAuthState.client_identifier)
+            ).first()
+            if consumed is None:
+                db.rollback()
+                raise HTTPException(
+                    status_code=400, detail="Invalid or expired auth state"
+                )
+            db.commit()
+            return int(consumed[0]), str(consumed[1])
+
+    pin_id, client_identifier = await anyio.to_thread.run_sync(consume_state)
 
     provider = request.app.state.plex_provider
     try:
@@ -639,93 +666,109 @@ async def plex_callback(request: Request) -> Response:
     except ValueError as exc:
         raise HTTPException(status_code=500, detail="Unable to store Plex token") from exc
 
-    with db_session(request) as db:
-        if env_eligible:
-            db.execute(
-                pg_insert(User)
-                .values(
-                    name=account.username or f"Plex {account.id}",
-                    role=desired_role,
-                    theme="system",
-                    auth_source="plex",
-                    plex_account_id=account.id,
-                    plex_token_encrypted=encrypted_token,
-                    plex_thumb=account.thumb,
-                    disabled=False,
-                    needs_approval=False,
-                    plex_login_granted=False,
+    account_id = int(account.id)
+    account_username = account.username
+    account_thumb = account.thumb
+
+    def store_login() -> str:
+        with _request_session_factory(request)() as db:
+            if env_eligible:
+                db.execute(
+                    pg_insert(User)
+                    .values(
+                        name=account_username or f"Plex {account_id}",
+                        role=desired_role,
+                        theme="system",
+                        auth_source="plex",
+                        plex_account_id=account_id,
+                        plex_token_encrypted=encrypted_token,
+                        plex_thumb=account_thumb,
+                        disabled=False,
+                        needs_approval=False,
+                        plex_login_granted=False,
+                    )
+                    .on_conflict_do_nothing(index_elements=["plex_account_id"])
                 )
-                .on_conflict_do_nothing(index_elements=["plex_account_id"])
-            )
-            user = db.execute(
-                select(User)
-                .where(User.plex_account_id == account.id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            ).scalar_one_or_none()
-            if user is None:
-                raise HTTPException(status_code=403, detail="Plex account is not allowed")
-            if user.disabled:
-                raise HTTPException(status_code=403, detail="Plex account is not allowed")
-        else:
-            user = db.execute(
-                select(User)
-                .where(User.plex_account_id == account.id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            ).scalar_one_or_none()
-            if (
-                user is None
-                or user.auth_source != "plex"
-                or user.disabled
-                or not user.plex_login_granted
-                or not _positive_account_id(user.plex_account_id)
-            ):
-                raise HTTPException(status_code=403, detail="Plex account is not allowed")
-
-        if account.username:
-            user.name = account.username
-        user.role = desired_role
-        user.auth_source = "plex"
-        user.plex_token_encrypted = encrypted_token
-        if account.thumb is not None:
-            user.plex_thumb = account.thumb
-        if user.theme not in (
-            "system",
-            "light",
-            "dark",
-            "tokyo-night",
-            "tokyo-night-storm",
-            "tokyo-night-day",
-            "catppuccin-latte",
-            "catppuccin-frappe",
-            "catppuccin-macchiato",
-            "catppuccin-mocha",
-        ):
-            user.theme = "system"
-
-        if desired_role == "admin":
-            state_row = db.execute(
-                select(AppState).where(AppState.id == 1).with_for_update()
-            ).scalar_one_or_none()
-            if state_row is None:
-                state_row = AppState(id=1, bootstrap_initialized=False, bootstrap_disabled=True)
-                db.add(state_row)
-                db.flush()
-            if not state_row.bootstrap_disabled:
-                state_row.bootstrap_disabled = True
-                if state_row.bootstrap_user_id is not None:
-                    bootstrap_user = db.get(User, state_row.bootstrap_user_id)
-                    if bootstrap_user is not None:
-                        bootstrap_user.disabled = True
-                    db.execute(
-                        delete(UserSession).where(
-                            UserSession.user_id == state_row.bootstrap_user_id
-                        )
+                user = db.execute(
+                    select(User)
+                    .where(User.plex_account_id == account_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                ).scalar_one_or_none()
+                if user is None:
+                    raise HTTPException(
+                        status_code=403, detail="Plex account is not allowed"
+                    )
+                if user.disabled:
+                    raise HTTPException(
+                        status_code=403, detail="Plex account is not allowed"
+                    )
+            else:
+                user = db.execute(
+                    select(User)
+                    .where(User.plex_account_id == account_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                ).scalar_one_or_none()
+                if (
+                    user is None
+                    or user.auth_source != "plex"
+                    or user.disabled
+                    or not user.plex_login_granted
+                    or not _positive_account_id(user.plex_account_id)
+                ):
+                    raise HTTPException(
+                        status_code=403, detail="Plex account is not allowed"
                     )
 
-        token = _issue_session(request, db, user)
-        db.commit()
+            if account_username:
+                user.name = account_username
+            user.role = desired_role
+            user.auth_source = "plex"
+            user.plex_token_encrypted = encrypted_token
+            if account_thumb is not None:
+                user.plex_thumb = account_thumb
+            if user.theme not in (
+                "system",
+                "light",
+                "dark",
+                "tokyo-night",
+                "tokyo-night-storm",
+                "tokyo-night-day",
+                "catppuccin-latte",
+                "catppuccin-frappe",
+                "catppuccin-macchiato",
+                "catppuccin-mocha",
+            ):
+                user.theme = "system"
+
+            if desired_role == "admin":
+                state_row = db.execute(
+                    select(AppState).where(AppState.id == 1).with_for_update()
+                ).scalar_one_or_none()
+                if state_row is None:
+                    state_row = AppState(
+                        id=1, bootstrap_initialized=False, bootstrap_disabled=True
+                    )
+                    db.add(state_row)
+                    db.flush()
+                if not state_row.bootstrap_disabled:
+                    state_row.bootstrap_disabled = True
+                    if state_row.bootstrap_user_id is not None:
+                        bootstrap_user = db.get(User, state_row.bootstrap_user_id)
+                        if bootstrap_user is not None:
+                            bootstrap_user.disabled = True
+                        db.execute(
+                            delete(UserSession).where(
+                                UserSession.user_id == state_row.bootstrap_user_id
+                            )
+                        )
+
+            token = _issue_session(request, db, user)
+            db.commit()
+            return token
+
+    token = await anyio.to_thread.run_sync(store_login)
 
     nonce = generate_token(24)
     response = RedirectResponse(url="/", status_code=302)

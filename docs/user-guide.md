@@ -229,6 +229,91 @@ appears with `Try again` while the library sections still show. An unknown
 artist shows `Artist not found` ("This artist isn't in the library") with
 `Browse artists`.
 
+Admins also get a `More actions for <name>` overflow menu in the header with
+`Re-sync from TIDAL...`.
+
+### Re-sync from TIDAL (admin)
+
+Use `Re-sync from TIDAL...` when an artist's files are damaged or tagged wrong.
+The dialog `Re-sync <name> from TIDAL?` says "Their albums in the library move
+to the recycle folder, then download again from TIDAL. Use it when files are
+damaged or tagged wrong." It checks TIDAL first (`Checking TIDAL for what would
+download again...`) and shows:
+
+- **Moves to the recycle folder**: the albums, tracks and known size, the
+  recycle retention (configured days, default 14; with 0 days they are deleted
+  at the next purge), and the album folder paths (up to 50, then `and N more
+  folders`).
+- **Downloads again from TIDAL**: the releases TIDAL has that match the
+  artist's policy, grouped by release kind, with the policy name. Under
+  `Future releases only` it notes that only releases after monitoring started
+  download, with `Change monitoring`.
+- **Albums that won't come back**: owned albums that aren't on TIDAL under the
+  current policy, listed before you confirm.
+- **Blockers**: `This can't run right now` lists what stops the re-sync, and
+  the confirm button stays disabled. Blockers include an unlinked TIDAL artist
+  or download account, downloads disabled, no matching releases, a release
+  claimed by another artist, a download or sync in progress, nothing in the
+  library to re-sync, and album folders that contain anything besides that
+  album's tracks and allowed extra files. The only allowed extra files are
+  `cover`, `folder`, `front` or `album` artwork images (`.jpg`, `.jpeg`,
+  `.png`, `.webp`) and `.cue`, `.log`, `.m3u` or `.m3u8` files; other images,
+  `.txt`, `.nfo`, other files and symlinks block it, and the message names the
+  files to move before re-syncing. Shared artist folders or unsafe tracks also
+  block it. Only one re-sync per artist can be queued, running or paused at a
+  time.
+
+If the artist isn't monitored, the dialog says re-syncing also starts
+monitoring, so new releases download automatically. The note "Listening
+history is kept. Plays re-attach to the tracks as each album finishes
+downloading." explains that history survives the cleanup.
+
+Choose `Re-sync N albums` (or `Re-sync`) to confirm with the previewed state.
+The toast `Re-sync started` offers `View jobs`, and the job appears on `Jobs`
+as `Re-sync <name> from TIDAL`. Only one confirm per artist goes through at a
+time; a second concurrent confirm returns 409. If the preview changed before
+you confirmed, the dialog refreshes; if the server refuses, `Couldn't start the
+re-sync` shows the reason (for example `A sync for <name> is already in
+progress. Wait for it to finish.` when another re-sync for the artist is
+already queued, running or paused). A failed or cancelled re-sync cannot be
+retried or resumed from `Jobs`: `Retry` and `Resume` return 409 `Start a new
+re-sync from the artist page`, so start a new re-sync from the artist page. A
+paused re-sync can still be resumed from `Jobs`. If TIDAL is busy, the dialog
+says `TIDAL is busy right now. Try again in ...` or `TIDAL didn't answer
+properly` with `Try again`.
+
+Before the first move, the job re-checks the confirmed preview: the manifest
+version, the artist's TIDAL link, every album, track path and file, and that
+TIDAL still lists every release to download. If TIDAL is unreachable it waits
+5 minutes and retries; if a release has disappeared it stops. It also reserves
+those releases for the artist and stops if another artist has one. Nothing
+moves if any check fails. Once any album has moved, a later album whose tracks
+or files changed is skipped with a warning on the job and left in place; the
+job still queues the confirmed downloads.
+
+The job recycles each album folder, removes the albums and tracks from the
+library, rescans Plex for the removed folders, and keeps listening history
+(plays become unmatched until the albums download again and are re-matched).
+The recycle purge keeps recycled copies from an unfinished re-sync until the
+job ends. Cleanup goes first: queued downloads for the artist wait until it
+finishes, and only a download that is running or mid-publish delays cleanup
+(by 5 minutes). The job then queues downloads for the previewed releases
+according to the policy (`Albums only` and `Albums and EPs` ignore release
+types), as backfill jobs with no member quota; daily TIDAL caps and download
+guards still apply even when Auto-download is off. A re-sync download fetches
+exactly the confirmed TIDAL release (no edition substitution; it fails with
+`TIDAL no longer offers this exact release` if TIDAL no longer has it) and
+stays on the same artist, with a warning on the job if TIDAL now lists it under
+another. It also fails with `Destination folder already has files; not
+replacing` instead of overwriting a destination folder that already has files.
+The job resumes after a restart without moving completed albums again. Before
+the first move it fails without moving a folder if downloads were disabled, the
+download account was unlinked, the artist was unmonitored, the policy or
+release types changed, or an album, track path or folder file changed since the
+preview (run the preview again); after the first move, a later changed album is
+skipped with a warning and left in place. An active download or sync blocks the
+preview.
+
 ### Import matches
 
 When the library import is unsure about a file, it lands under `Import matches`
@@ -527,8 +612,8 @@ auto-add settings in the dialog `Discovery for <name>`.
 ## Jobs
 
 `Jobs` lists "Background work: imports, downloads, syncs and clean-up. Pause,
-resume, retry or cancel as needed." Jobs include imports, downloads and
-scheduled work, with status (`Queued`, `Paused`, `Waiting for approval`,
+resume, retry or cancel as needed." Jobs include imports, downloads, admin
+re-syncs and scheduled work, with status (`Queued`, `Paused`, `Waiting for approval`,
 `Failed`, `Cancelled`, `Rejected`, `Done`), progress percentage while running,
 `Attempts`, errors, and actions such as Pause, Resume, Retry and Cancel.
 Empty state: `No jobs yet` ("Imports, downloads and scheduled work show up
@@ -967,8 +1052,9 @@ Removed or replaced music files (for example singles replaced by their album,
 duplicate copies you choose not to keep, or a file you recycle from `Library` >
 `Review`) move to the `.recycle` folder inside the shared music library. They
 stay there for `Keep replaced files` days (default 14) and the `Recycle purge`
-job deletes older entries. Until then you can restore a file manually from the
-recycle folder; there is no Restore button. The recycle folder uses file
+job deletes older entries; recycled copies from an unfinished re-sync are kept
+until that re-sync job ends. Until then you can restore a file manually from
+the recycle folder; there is no Restore button. The recycle folder uses file
 locking, so the library share needs working POSIX locks (NFSv4 or similar).
 
 ### Metadata authority and autofix
@@ -1005,6 +1091,10 @@ at `Settings` > `Advanced` > `Metadata` (see
 - Wait for the pause to end. To reduce repeat hits, lower `TIDAL` requests per
   second or `TIDAL burst`, raise the pauses between tracks or albums, or lower
   the daily caps in `Settings`.
+- A quick TIDAL lookup (catalog search, artist TIDAL details or a re-sync
+  preview) can say `TIDAL is busy right now. Try again in ...` when the shared
+  limiter cannot give the web request a slot within about 5 seconds. Wait for
+  the shown time and choose `Try again`; this does not pause downloads.
 - If the TIDAL download account shows `Not linked` or downloads keep failing
   after the pause ends, re-link the shared account.
 

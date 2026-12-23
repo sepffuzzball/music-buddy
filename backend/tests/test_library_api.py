@@ -1991,3 +1991,68 @@ def test_manual_retry_clears_stale_warnings_and_preserves_extra_and_runs(
         assert row is not None
         assert row.status == "queued"
         assert row.extra == {"warnings": ["pause warning"], "note": "preserve on resume"}
+
+def test_artist_resync_retry_is_rejected_and_resume_keeps_manifest(
+    client: TestClient, app: Any
+) -> None:
+    csrf, _admin_id = _admin_login(client)
+    headers = mutation_headers(csrf)
+    manifest = {"artist_id": 42, "albums": [], "downloads": []}
+    extra = {
+        "stage": "sync",
+        "manifest": manifest,
+        "expected_version": "version-1",
+    }
+    with app.state.session_factory() as db:
+        failed = Job(
+            kind="artist_resync",
+            status="failed",
+            priority=0,
+            payload={"artist_id": 42, "version": "version-1"},
+            extra=dict(extra),
+            progress=50,
+            attempts=2,
+            error="boom",
+        )
+        cancelled = Job(
+            kind="artist_resync",
+            status="cancelled",
+            priority=0,
+            payload={"artist_id": 42, "version": "version-1"},
+            extra=dict(extra),
+            progress=50,
+            attempts=1,
+        )
+        paused = Job(
+            kind="artist_resync",
+            status="paused",
+            priority=0,
+            payload={"artist_id": 42, "version": "version-1"},
+            extra=dict(extra),
+            progress=50,
+            attempts=1,
+        )
+        db.add_all([failed, cancelled, paused])
+        db.commit()
+        failed_id = int(failed.id)
+        cancelled_id = int(cancelled.id)
+        paused_id = int(paused.id)
+
+    for job_id in (failed_id, cancelled_id):
+        retried = client.post(f"/api/jobs/{job_id}/retry", headers=headers)
+        assert retried.status_code == 409
+        assert retried.json()["detail"] == "Start a new re-sync from the artist page"
+    resume_failed = client.post(f"/api/jobs/{failed_id}/resume", headers=headers)
+    assert resume_failed.status_code == 409
+    assert (
+        resume_failed.json()["detail"]
+        == "Start a new re-sync from the artist page"
+    )
+    resumed = client.post(f"/api/jobs/{paused_id}/resume", headers=headers)
+    assert resumed.status_code == 200
+    with app.state.session_factory() as db:
+        row = db.get(Job, paused_id)
+        assert row is not None
+        assert row.status == "queued"
+        assert row.extra["manifest"] == manifest
+        assert row.extra["expected_version"] == "version-1"

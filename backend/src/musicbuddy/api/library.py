@@ -41,6 +41,7 @@ CANCELLED_STATUSES = frozenset({"cancelled", "canceled", "aborted"})
 DONE_STATUSES = frozenset({"done", "completed", "succeeded"})
 TERMINAL_STATUSES = FAILED_STATUSES | CANCELLED_STATUSES | DONE_STATUSES
 IMPORT_RETRY_DETAIL = "Upload the file again to retry this import."
+RESYNC_RETRY_DETAIL = "Start a new re-sync from the artist page"
 
 
 class IdOut(BaseModel):
@@ -528,7 +529,9 @@ def _canonical_artist_name(
     request: Request, db: Session, tidal_id: str
 ) -> str:
     settings = request.app.state.settings
-    provider = tidal._source_provider(request, db, settings)
+    provider = tidal._source_provider(
+        request, db, settings, max_wait=tidal.WEB_SOURCE_MAX_WAIT_SECONDS
+    )
     details = tidal._provider_operation(lambda: provider.artist_details(tidal_id))
     if details is None:
         raise HTTPException(status_code=404, detail="Artist not found")
@@ -907,6 +910,8 @@ def change_job_state(
         # A running job keeps its progress and payload; the worker finishes its current write.
         job.status = "paused"
     elif action == "resume":
+        if job.kind == "artist_resync" and status in FAILED_STATUSES | CANCELLED_STATUSES:
+            raise HTTPException(status_code=409, detail=RESYNC_RETRY_DETAIL)
         if status not in PAUSED_STATUSES:
             raise HTTPException(
                 status_code=409, detail=_invalid_job_state_detail(status)
@@ -915,6 +920,8 @@ def change_job_state(
         job.next_run = utcnow()
         job.claim_token = None
     elif action == "retry":
+        if job.kind == "artist_resync" and status in FAILED_STATUSES | CANCELLED_STATUSES:
+            raise HTTPException(status_code=409, detail=RESYNC_RETRY_DETAIL)
         if job.kind == "listen_import" and status in TERMINAL_STATUSES:
             raise HTTPException(
                 status_code=409,

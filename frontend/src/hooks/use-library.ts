@@ -506,6 +506,38 @@ export function useReviewFile() {
   })
 }
 
+/**
+ * Admin: what re-syncing an artist from TIDAL would do. A mutation, so it
+ * is asked fresh each time the dialog opens and never served from cache.
+ */
+export function useArtistResyncPreview() {
+  return useLibraryMutation((c, id: number) => c.artistResyncPreview(id), {
+    invalidates: [],
+    handleError: () => true,
+  })
+}
+
+/**
+ * Admin: start the re-sync previewed (by version). Errors are left to the
+ * dialog to show inline; the library, artist page, summary, wanted list
+ * and jobs all refresh.
+ */
+export function useArtistResync() {
+  return useLibraryMutation(
+    (c, vars: { id: number; version: string }) =>
+      c.artistResync(vars.id, vars.version),
+    {
+      invalidates: [
+        libraryKeys.library,
+        libraryKeys.jobs,
+        libraryKeys.wanted,
+        libraryKeys.calendar,
+      ],
+      handleError: () => true,
+    }
+  )
+}
+
 /** Admin: move the file to recycle, echoing the path and version shown. */
 export function useRecycleReview() {
   return useLibraryMutation(

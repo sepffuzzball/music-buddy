@@ -56,7 +56,9 @@ from musicbuddy.jobs.control import (
     checkpoint,
     shutdown_requested,
 )
-from musicbuddy.jobs.monitor import fill_album_cover_if_empty
+from musicbuddy.jobs.dispatch import enqueue
+from musicbuddy.jobs.monitor import fill_album_cover_if_empty, lock_artist
+from musicbuddy.jobs.registry import PRIORITY
 from musicbuddy.library.quality_rules import needs_upgrade
 from musicbuddy.pipeline.audio import (
     ReplaceRecoveryConflict,
@@ -76,7 +78,11 @@ from musicbuddy.providers.musicbrainz import (
 from musicbuddy.providers.musicbrainz import provider_for as musicbrainz_provider_for
 from musicbuddy.providers.plex.library import PlexLibraryProvider
 from musicbuddy.providers.plex.library import library_provider_for as plex_library_provider_for
-from musicbuddy.providers.tidal import fetch_tidal_artwork, source_for
+from musicbuddy.providers.tidal import (
+    TidalProviderError,
+    fetch_tidal_artwork,
+    source_for,
+)
 
 CONFIDENCE_TAG = 1.0
 CONFIDENCE_ISRC = 0.95
@@ -91,6 +97,8 @@ MAX_TITLE_LENGTH = 512
 MAX_TAG_NUMBER_DIGITS = 6
 _QUERY_RE = re.compile(r"(https?://[^\s?#\"'<>]+)[?#][^\s\"'<>]*")
 _CANCELLED_STATUSES = frozenset({"cancelled", "canceled", "aborted"})
+_ACTIVE_JOB_STATUSES = ("pending_approval", "queued", "running", "paused")
+_RESYNC_CLEANUP_DEFER = timedelta(minutes=5)
 _WHITESPACE_RE = re.compile(r"\s+")
 
 AUDIO_EXTENSIONS = frozenset(
@@ -230,6 +238,18 @@ def _defer_for_quota(db: Session, job: Job, app_settings: Any) -> None:
     job.finished_at = None
     job.error = None
     job.next_run = _next_local_midnight(str(app_settings.timezone))
+    db.commit()
+
+
+def _defer_for_resync_cleanup(db: Session, job: Job) -> None:
+    job.status = "queued"
+    job.attempts = max(0, int(job.attempts or 0) - 1)
+    job.claim_token = None
+    job.heartbeat_at = None
+    job.started_at = None
+    job.finished_at = None
+    job.error = None
+    job.next_run = utcnow() + _RESYNC_CLEANUP_DEFER
     db.commit()
 
 
@@ -1488,8 +1508,16 @@ def _normalize_title(value: Any) -> str:
 
 
 def _select_album_edition(
-    source: Any, album: dict[str, Any]
+    source: Any,
+    album: dict[str, Any],
+    *,
+    requested_id: str | None = None,
 ) -> dict[str, Any]:
+    if requested_id is not None:
+        requested = str(requested_id).strip()
+        if str(album.get("id") or "") != requested:
+            raise LibraryJobError("TIDAL no longer offers this exact release")
+        return album
     album_id = str(album["id"])
     album_title = _normalize_title(album.get("title"))
     artist_id = str(album.get("artist_id") or "")
@@ -2739,64 +2767,111 @@ def _store_downloaded_album(
     *,
     installed_tracks: list[_InstalledTrack] | None = None,
     update_album: bool = True,
+    resync: bool = False,
+    resync_album_id: int | None = None,
+    job: Job | None = None,
 ) -> Album:
     artist_name = str(album_meta["artist"])
     artist_tidal_id = album_meta.get("artist_id")
-    artist = None
-    if isinstance(artist_tidal_id, str) and artist_tidal_id:
-        artist = db.execute(
-            select(Artist)
-            .where(Artist.tidal_id == artist_tidal_id)
-            .order_by(Artist.id)
+    album_id = str(album_meta["album_id"])
+    album_title = str(album_meta["title"])
+    artist: Artist | None = None
+    album: Album | None = None
+    if resync:
+        if resync_album_id is not None:
+            album = db.execute(
+                select(Album)
+                .where(Album.id == resync_album_id)
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+        if album is None:
+            album = db.execute(
+                select(Album)
+                .where(Album.tidal_id == album_id)
+                .order_by(Album.id)
+                .limit(1)
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+        if album is None:
+            raise LibraryJobError(
+                f"Reserved album row for TIDAL release {album_id} is missing"
+            )
+        canonical_artist: Artist | None = None
+        if isinstance(artist_tidal_id, str) and artist_tidal_id.strip():
+            canonical_artist = db.execute(
+                select(Artist)
+                .where(Artist.tidal_id == artist_tidal_id.strip())
+                .order_by(Artist.id)
+                .limit(1)
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+        if canonical_artist is None:
+            canonical_artist = _find_artist(db, artist_name)
+        if (
+            canonical_artist is None
+            or int(canonical_artist.id) != int(album.artist_id)
+        ) and job is not None:
+            _record_warning(
+                job,
+                f"TIDAL lists {album_title} under a different artist; "
+                "keeping the reserved artist",
+            )
+        artist = db.get(Artist, int(album.artist_id))
+    else:
+        if isinstance(artist_tidal_id, str) and artist_tidal_id:
+            artist = db.execute(
+                select(Artist)
+                .where(Artist.tidal_id == artist_tidal_id)
+                .order_by(Artist.id)
+                .limit(1)
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+        if artist is None:
+            artist = _find_artist(db, artist_name)
+        if artist is None:
+            artist = Artist(
+                name=artist_name,
+                tidal_id=artist_tidal_id if isinstance(artist_tidal_id, str) else None,
+                mbid=None,
+                monitored=False,
+                policy="all",
+                extra={},
+            )
+            db.add(artist)
+            db.flush()
+        elif (
+            update_album
+            and isinstance(artist_tidal_id, str)
+            and artist_tidal_id
+            and not artist.tidal_id
+        ):
+            artist.tidal_id = artist_tidal_id
+
+        album = db.execute(
+            select(Album)
+            .where(Album.tidal_id == album_id)
+            .order_by(Album.id)
             .limit(1)
             .execution_options(populate_existing=True)
         ).scalar_one_or_none()
-    if artist is None:
-        artist = _find_artist(db, artist_name)
-    if artist is None:
-        artist = Artist(
-            name=artist_name,
-            tidal_id=artist_tidal_id if isinstance(artist_tidal_id, str) else None,
-            mbid=None,
-            monitored=False,
-            policy="all",
-            extra={},
-        )
-        db.add(artist)
-        db.flush()
-    elif (
-        update_album
-        and isinstance(artist_tidal_id, str)
-        and artist_tidal_id
-        and not artist.tidal_id
-    ):
-        artist.tidal_id = artist_tidal_id
-
-    album_id = str(album_meta["album_id"])
-    album_title = str(album_meta["title"])
-    album = db.execute(
-        select(Album)
-        .where(Album.tidal_id == album_id)
-        .order_by(Album.id)
-        .limit(1)
-        .execution_options(populate_existing=True)
-    ).scalar_one_or_none()
-    if album is None:
-        album = _find_album(db, artist.id, album_title)
-    if album is None:
-        album = Album(
-            artist_id=artist.id,
-            title=album_title,
-            tidal_id=album_id,
-            kind=str(album_meta["kind"] or "album"),
-            status="owned",
-            extra={},
-        )
-        db.add(album)
-        db.flush()
+        if album is None:
+            album = _find_album(db, artist.id, album_title)
+        if album is None:
+            album = Album(
+                artist_id=artist.id,
+                title=album_title,
+                tidal_id=album_id,
+                kind=str(album_meta["kind"] or "album"),
+                status="owned",
+                extra={},
+            )
+            db.add(album)
+            db.flush()
     quality = album_meta.get("quality")
     if update_album:
-        album.artist_id = artist.id
+        if not resync:
+            assert artist is not None
+            album.artist_id = artist.id
         album.title = album_title
         album.tidal_id = album_id
         release_date = album_meta.get("release_date")
@@ -2929,6 +3004,51 @@ def _store_downloaded_album(
     return album
 
 
+def _download_artist_ids(
+    db: Session, album_meta: dict[str, Any]
+) -> list[int]:
+    """Resolve the artist ids a download must lock, in ascending order."""
+    artist_ids: set[int] = set()
+    album_tidal_id = str(album_meta.get("album_id") or "").strip()
+    if album_tidal_id:
+        album = db.execute(
+            select(Album.artist_id)
+            .where(Album.tidal_id == album_tidal_id)
+            .order_by(Album.id)
+            .limit(1)
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if album is not None:
+            artist_ids.add(int(album))
+    artist_tidal_id = album_meta.get("artist_id")
+    if isinstance(artist_tidal_id, str) and artist_tidal_id.strip():
+        artist_id = db.execute(
+            select(Artist.id)
+            .where(Artist.tidal_id == artist_tidal_id.strip())
+            .order_by(Artist.id)
+            .limit(1)
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if artist_id is not None:
+            artist_ids.add(int(artist_id))
+    return sorted(artist_ids)
+
+
+def _active_resync_cleanup(db: Session, artist_id: int) -> bool:
+    statement = (
+        select(Job.id)
+        .where(
+            Job.kind == "artist_resync",
+            Job.status.in_(_ACTIVE_JOB_STATUSES),
+            func.jsonb_extract_path_text(Job.payload, "artist_id")
+            == str(artist_id),
+            func.jsonb_extract_path_text(Job.extra, "stage") == "cleanup",
+        )
+        .limit(1)
+    )
+    return db.scalar(statement) is not None
+
+
 def _handle_download(db: Session, job: Job, settings: Settings) -> None:
     if not settings.downloads_enabled:
         return
@@ -2949,6 +3069,21 @@ def _handle_download(db: Session, job: Job, settings: Settings) -> None:
 
     extra = dict(job.extra) if isinstance(job.extra, dict) else {}
     upgrade = bool(extra.get("upgrade"))
+    raw_resync_job_id = extra.get("resync_job_id")
+    resync_download = raw_resync_job_id is not None and not isinstance(
+        raw_resync_job_id, bool
+    )
+    resync_album_id: int | None = None
+    raw_resync_album_id = extra.get("resync_album_id")
+    if raw_resync_album_id is not None and not isinstance(
+        raw_resync_album_id, bool
+    ):
+        try:
+            parsed_resync_album = int(str(raw_resync_album_id))
+        except (TypeError, ValueError):
+            parsed_resync_album = 0
+        if parsed_resync_album > 0:
+            resync_album_id = parsed_resync_album
     release_id: int | None = None
     for candidate in (extra.get("release_id"), payload.get("release_id")):
         if candidate is None or isinstance(candidate, bool):
@@ -3016,6 +3151,16 @@ def _handle_download(db: Session, job: Job, settings: Settings) -> None:
                                 release_id=release_id,
                                 tidal_album_id=str(album_id_raw),
                             )
+                            enqueue(
+                                db,
+                                "listen_match",
+                                None,
+                                {
+                                    "trigger": "download",
+                                    "job_id": int(job.id),
+                                },
+                                priority=PRIORITY["backfill"],
+                            )
                     except LibraryJobError:
                         album_row = None
             if album_row is None:
@@ -3031,10 +3176,25 @@ def _handle_download(db: Session, job: Job, settings: Settings) -> None:
                 (extra.get("release_id"), payload.get("release_id")),
                 tidal_id,
             )
-            album_raw = source.album(tidal_id)
+            try:
+                album_raw = source.album(tidal_id)
+            except TidalProviderError as exc:
+                if resync_download:
+                    raise LibraryJobError(
+                        "TIDAL no longer offers this exact release"
+                    ) from exc
+                raise
             if not isinstance(album_raw, dict):
+                if resync_download:
+                    raise LibraryJobError(
+                        "TIDAL no longer offers this exact release"
+                    )
                 raise LibraryJobError(f"TIDAL returned an invalid album for {tidal_id}")
-            album = _select_album_edition(source, album_raw)
+            album = _select_album_edition(
+                source,
+                album_raw,
+                requested_id=tidal_id if resync_download else None,
+            )
             if "complete" in album and not album.get("complete"):
                 raise LibraryJobError(
                     f"TIDAL album {album.get('id')!r} ({album.get('title')!r}) is incomplete"
@@ -3201,9 +3361,23 @@ def _handle_download(db: Session, job: Job, settings: Settings) -> None:
                 upgrade_rejected = False
                 recycle_rejected_staging = False
                 recycle_staging_skip: Path | None = None
-                album_lock(db, album_relative.as_posix())
-                album_lock(db, destination_album.as_posix())
+                destination_artist_ids = _download_artist_ids(db, album_meta)
+                for artist_id in destination_artist_ids:
+                    lock_artist(db, artist_id)
+                for lock_key in sorted(
+                    {
+                        album_relative.as_posix(),
+                        destination_album.as_posix(),
+                    }
+                ):
+                    album_lock(db, lock_key)
                 _revalidate_job_claim(db, job, original_claim_token)
+                if any(
+                    _active_resync_cleanup(db, artist_id)
+                    for artist_id in destination_artist_ids
+                ):
+                    _defer_for_resync_cleanup(db, job)
+                    return
                 installed_tracks: list[_InstalledTrack] | None = None
                 recycle_root = Path(settings.library_path) / ".recycle"
                 replace_op_id = f"job{job.id}"
@@ -3214,6 +3388,17 @@ def _handle_download(db: Session, job: Job, settings: Settings) -> None:
                     db.commit()
                     raise LibraryJobError(str(exc)) from exc
                 destination_exists = destination_exists or destination_album.exists()
+                if (
+                    resync_download
+                    and destination_exists
+                    and (
+                        not destination_album.is_dir()
+                        or any(destination_album.iterdir())
+                    )
+                ):
+                    raise LibraryJobError(
+                        "Destination folder already has files; not replacing"
+                    )
                 if destination_exists and upgrade:
                     existing_album_row = _find_existing_album_row(
                         db, album_meta, album_relative
@@ -3302,6 +3487,9 @@ def _handle_download(db: Session, job: Job, settings: Settings) -> None:
                         album_meta,
                         installed_tracks=installed_tracks or [],
                         update_album=False,
+                        resync=resync_download,
+                        resync_album_id=resync_album_id,
+                        job=job,
                     )
                 else:
                     album_row = _store_downloaded_album(
@@ -3309,6 +3497,9 @@ def _handle_download(db: Session, job: Job, settings: Settings) -> None:
                         plans,
                         album_meta,
                         installed_tracks=installed_tracks,
+                        resync=resync_download,
+                        resync_album_id=resync_album_id,
+                        job=job,
                     )
                     _mark_release_downloaded(
                         db,
@@ -3333,6 +3524,14 @@ def _handle_download(db: Session, job: Job, settings: Settings) -> None:
                     ),
                 )
                 job.progress = 100
+                # Publish rows and the history re-link job commit atomically.
+                enqueue(
+                    db,
+                    "listen_match",
+                    None,
+                    {"trigger": "download", "job_id": int(job.id)},
+                    priority=PRIORITY["backfill"],
+                )
                 db.commit()
                 if installed_tracks:
                     for entry in installed_tracks:

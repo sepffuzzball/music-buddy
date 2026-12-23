@@ -483,6 +483,41 @@ export interface ArtistTopTrack {
  * download account isn't linked, 503 while TIDAL rate limits, 502 when
  * TIDAL fails. `linked` is false when the artist has no TIDAL match.
  */
+/** A release a re-sync would download from TIDAL. */
+export interface ResyncDownload {
+  tidal_id: string
+  title: string
+  /** Release kind, e.g. "album", "ep". */
+  kind: string
+  release_date: string | null
+}
+
+/**
+ * GET /api/artists/{id}/resync: what a re-sync from TIDAL would do. The
+ * server asks TIDAL for it, so it can be slow, 503 (busy, Retry-After) or
+ * 502.
+ */
+export interface ArtistResyncPreview {
+  /** Owned albums (and their tracks) that move to the recycle folder. */
+  albums: number
+  tracks: number
+  /** Size on disk, when the server knows it. */
+  bytes: number | null
+  /** Album folders, at most 50; albums says how many there are in all. */
+  paths: string[]
+  /** Reasons it can't run now (text to show); empty when it can. */
+  blockers: string[]
+  /** What downloads again under the current policy, as TIDAL has it. */
+  will_download: ResyncDownload[]
+  /** Owned albums that leave and don't come back under the policy. */
+  not_returning: { id: number; title: string }[]
+  /** The monitoring the downloads follow. */
+  policy: string | null
+  release_types: string[]
+  /** Echo to POST so the server can tell the preview is still current. */
+  version: string
+}
+
 export interface ArtistTidal {
   linked: boolean
   image: string | null
@@ -928,19 +963,37 @@ export class ApiError extends Error {
   readonly detail: unknown
   /** A machine-readable reason some errors carry, e.g. discovery 409s. */
   readonly code: string | undefined
+  /** Seconds from a Retry-After header (e.g. TIDAL busy, 503), if any. */
+  readonly retryAfter: number | undefined
 
   constructor(
     status: number,
     message: string,
     detail?: unknown,
-    code?: string
+    code?: string,
+    retryAfter?: number
   ) {
     super(message)
     this.name = "ApiError"
     this.status = status
     this.detail = detail
     this.code = code
+    this.retryAfter = retryAfter
   }
+}
+
+/** Retry-After as seconds: a number of seconds or an HTTP date. */
+export function retryAfterSeconds(
+  value: string | null,
+  now = Date.now()
+): number | undefined {
+  if (!value) return undefined
+  const text = value.trim()
+  if (/^\d+$/.test(text)) return Number(text)
+  const at = Date.parse(text)
+  return Number.isNaN(at)
+    ? undefined
+    : Math.max(0, Math.ceil((at - now) / 1000))
 }
 
 interface ValidationIssue {
@@ -1027,7 +1080,8 @@ export function createApiClient(transport: Transport) {
         res.status,
         message,
         typeof detail === "string" ? undefined : detail,
-        code
+        code,
+        retryAfterSeconds(res.headers.get("Retry-After"))
       )
     }
     if (res.status === 204) return undefined as T
@@ -1099,6 +1153,15 @@ export function createApiClient(transport: Transport) {
     artist: (id: number) => request<ArtistDetail>("GET", `/api/artists/${id}`),
     artistTidal: (id: number) =>
       request<ArtistTidal>("GET", `/api/artists/${id}/tidal`),
+    /** Admin: what a re-sync from TIDAL would move and download. */
+    artistResyncPreview: (id: number) =>
+      request<ArtistResyncPreview>("GET", `/api/artists/${id}/resync`),
+    /**
+     * Admin: start the re-sync shown by artistResyncPreview(); send its
+     * version. 409 (with a reason) when it went stale or is blocked.
+     */
+    artistResync: (id: number, version: string) =>
+      request<Created>("POST", `/api/artists/${id}/resync`, { version }),
     importLibrary: () => request<Created>("POST", "/api/library/import"),
     resolveReview: (id: number, mbid: string) =>
       request<Created>("PATCH", `/api/library/review/${id}`, { mbid }),

@@ -1066,3 +1066,28 @@ def test_move_with_version_keeps_op_id_idempotency(tmp_path: Path) -> None:
     assert again == destination
     assert destination.read_bytes() == b"old-audio"
     assert source.read_bytes() == b"replacement-audio"
+
+def test_purge_keep_predicate_protects_selected_manifest(tmp_path: Path) -> None:
+    library = tmp_path / "library"
+    now = datetime(2026, 6, 1, tzinfo=UTC)
+    kept_source = _write(library / "Artist" / "Kept.flac", b"kept")
+    kept = recycle.move(
+        library, kept_source, op_id="resync:7:1", now=now - timedelta(days=30)
+    )
+    other_source = _write(library / "Artist" / "Other.flac", b"other")
+    other = recycle.move(
+        library, other_source, op_id="resync:8:1", now=now - timedelta(days=30)
+    )
+
+    purged = recycle.purge(
+        library,
+        14,
+        now=now,
+        keep=lambda manifest: str(manifest.get("op_id") or "").startswith(
+            "resync:7:"
+        ),
+    )
+
+    assert purged == 1
+    assert kept.exists()
+    assert not other.exists()

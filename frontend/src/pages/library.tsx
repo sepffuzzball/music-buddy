@@ -75,7 +75,11 @@ import { useServerSettings, useWanted } from "@/hooks/use-monitoring"
 import { useReviewCounts } from "@/hooks/use-review"
 import { initials } from "@/lib/format"
 import { libraryContent, parseMbid, policyLabel, yearOf } from "@/lib/library"
-import { releaseTypeLabel, wantedStatus } from "@/lib/monitoring"
+import {
+  RELEASE_TYPE_NOUNS,
+  releaseTypeLabel,
+  wantedStatus,
+} from "@/lib/monitoring"
 import { cn } from "@/lib/utils"
 
 export const libraryTabs = ["artists", "albums", "wanted", "review"] as const
@@ -892,14 +896,7 @@ function ReviewList({
 const count = (n: number, one: string, many = `${one}s`) =>
   `${n.toLocaleString()} ${n === 1 ? one : many}`
 
-const KIND_NAMES: Record<string, [string, string]> = {
-  album: ["album", "albums"],
-  ep: ["EP", "EPs"],
-  single: ["single", "singles"],
-  live: ["live album", "live albums"],
-  compilation: ["compilation", "compilations"],
-  remix: ["remix", "remixes"],
-}
+const KIND_NAMES = RELEASE_TYPE_NOUNS
 const KIND_ORDER = Object.keys(KIND_NAMES)
 
 /** "120 albums · 14 EPs · 3 singles", largest kinds in the usual order. */

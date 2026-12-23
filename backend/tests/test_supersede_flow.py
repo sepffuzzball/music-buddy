@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from musicbuddy.core.recycle import LOCK_NAME
-from musicbuddy.db.music import Album, Artist, Release, Track
+from musicbuddy.db.music import Album, Artist, Job, Release, Track
 from musicbuddy.jobs import dispatch
 from musicbuddy.jobs import library as library_jobs
 from musicbuddy.main import create_app
@@ -264,6 +264,17 @@ def test_single_download_then_album_download_recycles_single(
             headers=headers,
         )
         assert single_request.status_code == 200, single_request.text
+        single_job_id = single_request.json()["id"]
+        assert dispatch.run_next(flow.settings) is True
+        with flow.app.state.session_factory() as db:
+            follow_up = db.scalars(
+                select(Job).where(Job.kind == "listen_match")
+            ).one()
+            assert follow_up.status == "queued"
+            assert follow_up.payload == {
+                "trigger": "download",
+                "job_id": single_job_id,
+            }
         assert dispatch.run_next(flow.settings) is True
         assert dispatch.run_next(flow.settings) is False
 
@@ -298,6 +309,20 @@ def test_single_download_then_album_download_recycles_single(
             headers=headers,
         )
         assert album_request.status_code == 200, album_request.text
+        album_job_id = album_request.json()["id"]
+        assert dispatch.run_next(flow.settings) is True
+        with flow.app.state.session_factory() as db:
+            follow_up = db.scalars(
+                select(Job)
+                .where(Job.kind == "listen_match")
+                .order_by(Job.id)
+            ).all()
+            assert len(follow_up) == 2
+            assert follow_up[-1].status == "queued"
+            assert follow_up[-1].payload == {
+                "trigger": "download",
+                "job_id": album_job_id,
+            }
         assert dispatch.run_next(flow.settings) is True
         assert dispatch.run_next(flow.settings) is False
 

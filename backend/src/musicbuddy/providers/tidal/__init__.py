@@ -5,9 +5,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -20,6 +22,7 @@ from requests import PreparedRequest, Response
 from requests.adapters import BaseAdapter, HTTPAdapter
 from sqlalchemy import select, text, update
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from tidalapi.album import Album
 from tidalapi.artist import Artist
@@ -52,6 +55,22 @@ TIDAL_OAUTH_SCOPES = "user.read collection.read"
 TIDAL_CDN_HOSTS = ("audio.tidal.com", "resources.tidal.com")
 TIDAL_TRACK_MAX_BYTES = 2 * 1024 * 1024 * 1024
 TIDAL_TOKEN_LOCK_KEY = 727276
+TIDAL_SOURCE_LOCK_TIMEOUT_SECONDS = 5.0
+
+
+class _WebDeadline:
+    """A cumulative wall-clock deadline for one bounded web request."""
+
+    def __init__(self, seconds: float) -> None:
+        self._seconds = max(float(seconds), 0.0)
+        self._started = time.monotonic()
+        self.wall = utcnow() + timedelta(seconds=self._seconds)
+
+    def remaining(self) -> float:
+        return max(0.0, self._seconds - (time.monotonic() - self._started))
+
+    def blocked(self) -> limiter.ProviderBlocked:
+        return limiter.ProviderBlocked(limiter.TIDAL_PROVIDER, self.wall)
 _ALBUM_TRACK_PAGE_SIZE = 100
 _DISCOGRAPHY_PAGE_SIZE = 100
 
@@ -258,6 +277,23 @@ def _apply_tokens_to_session(session: Any, tokens: Mapping[str, Any]) -> None:
 _DEFAULT_TIDAL_TIMEOUT: tuple[float, float] = (10.0, 30.0)
 
 
+def _deadline_http_timeout(
+    timeout: float | tuple[float | None, float | None] | None,
+    deadline: _WebDeadline | None,
+) -> float | tuple[float | None, float | None] | None:
+    if deadline is None:
+        return timeout
+    remaining = max(deadline.remaining(), 0.5)
+    configured = _DEFAULT_TIDAL_TIMEOUT if timeout is None else timeout
+    if isinstance(configured, tuple):
+        connect, read = configured
+        return (
+            remaining if connect is None else min(float(connect), remaining),
+            remaining if read is None else min(float(read), remaining),
+        )
+    return min(float(configured), remaining)
+
+
 class _TimeoutHTTPAdapter(HTTPAdapter):
     """Requests adapter applying a default connect/read timeout when omitted."""
 
@@ -433,6 +469,52 @@ def complete_download_pkce(
         raise TidalProviderError("TIDAL login could not be completed") from exc
 
 
+def _apply_lock_timeout(
+    db: Session,
+    deadline: _WebDeadline | None,
+    *,
+    use_default: bool = False,
+) -> None:
+    if deadline is None:
+        if not use_default:
+            return
+        seconds = max(TIDAL_SOURCE_LOCK_TIMEOUT_SECONDS, 0.001)
+    else:
+        remaining = deadline.remaining()
+        if remaining <= 0:
+            raise deadline.blocked()
+        seconds = min(
+            max(remaining, 0.001),
+            max(TIDAL_SOURCE_LOCK_TIMEOUT_SECONDS, 0.001),
+        )
+    timeout_ms = max(1, math.ceil(seconds * 1000))
+    db.execute(
+        text("SELECT set_config('lock_timeout', :timeout, true)"),
+        {"timeout": f"{timeout_ms}ms"},
+    )
+
+
+def _is_lock_timeout_error(exc: DBAPIError) -> bool:
+    original = getattr(exc, "orig", None)
+    for attribute in ("sqlstate", "pgcode"):
+        if getattr(original, attribute, None) == "55P03":
+            return True
+    return False
+
+
+def _raise_lock_timeout(
+    deadline: _WebDeadline | None,
+    *,
+    use_default: bool = False,
+) -> None:
+    if deadline is not None:
+        raise deadline.blocked() from None
+    seconds = TIDAL_SOURCE_LOCK_TIMEOUT_SECONDS if use_default else 0.0
+    raise limiter.ProviderBlocked(
+        limiter.TIDAL_PROVIDER, utcnow() + timedelta(seconds=seconds)
+    ) from None
+
+
 def _install_locked_token_refresh(
     session: Any,
     *,
@@ -441,6 +523,7 @@ def _install_locked_token_refresh(
     settings: Settings,
     state: dict[str, Any],
     on_change: Callable[[], None] | None = None,
+    deadline: _WebDeadline | None = None,
 ) -> None:
     """Serialize tidalapi token refreshes across processes with the shared lock."""
     original = getattr(session, "token_refresh", None)
@@ -449,9 +532,16 @@ def _install_locked_token_refresh(
 
     def locked_token_refresh(refresh_token: str) -> bool:
         with Session(db_engine) as refresh_db:
-            refresh_db.execute(
-                text("SELECT pg_advisory_lock(:key)"), {"key": TIDAL_TOKEN_LOCK_KEY}
-            )
+            _apply_lock_timeout(refresh_db, deadline)
+            try:
+                refresh_db.execute(
+                    text("SELECT pg_advisory_lock(:key)"),
+                    {"key": TIDAL_TOKEN_LOCK_KEY},
+                )
+            except DBAPIError as exc:
+                if _is_lock_timeout_error(exc):
+                    _raise_lock_timeout(deadline)
+                raise
             try:
                 link = refresh_db.scalar(select(Link).where(Link.id == link_id))
                 if link is None:
@@ -470,9 +560,15 @@ def _install_locked_token_refresh(
                 if not refreshed:
                     return False
                 new_tokens = tokens_from_tidal_session(session)
-                token_link = refresh_db.scalar(
-                    select(Link).where(Link.id == link_id).with_for_update()
-                )
+                _apply_lock_timeout(refresh_db, deadline)
+                try:
+                    token_link = refresh_db.scalar(
+                        select(Link).where(Link.id == link_id).with_for_update()
+                    )
+                except DBAPIError as exc:
+                    if _is_lock_timeout_error(exc):
+                        _raise_lock_timeout(deadline)
+                    raise
                 if token_link is None:
                     raise TidalProviderError("TIDAL link was removed")
                 if token_link.secret != state["expected_secret"]:
@@ -501,17 +597,28 @@ def _install_locked_token_refresh(
     session.token_refresh = locked_token_refresh
 
 
-def source_for(db: Session, settings: Settings) -> SourceProvider:
+def source_for(
+    db: Session,
+    settings: Settings,
+    max_wait: float | None = None,
+) -> SourceProvider:
     """Build a concrete source provider using the linked download account only."""
     engine = db.get_bind()
     app_settings = settings_store.load(db)
     db_engine = getattr(engine, "engine", engine)
-    boundary = _LimiterBoundary(engine, app_settings)
+    deadline = _WebDeadline(max_wait) if max_wait is not None else None
+    boundary = _LimiterBoundary(engine, app_settings, deadline=deadline)
     lock_held = False
     with Session(db_engine) as lock_db:
-        lock_db.execute(
-            text("SELECT pg_advisory_lock(:key)"), {"key": TIDAL_TOKEN_LOCK_KEY}
-        )
+        _apply_lock_timeout(lock_db, deadline, use_default=True)
+        try:
+            lock_db.execute(
+                text("SELECT pg_advisory_lock(:key)"), {"key": TIDAL_TOKEN_LOCK_KEY}
+            )
+        except DBAPIError as exc:
+            if _is_lock_timeout_error(exc):
+                _raise_lock_timeout(deadline, use_default=True)
+            raise
         try:
             link = db.scalar(select(Link).where(Link.key == DOWNLOAD_LINK_KEY))
             if link is None:
@@ -525,14 +632,20 @@ def source_for(db: Session, settings: Settings) -> SourceProvider:
 
             def persist(new_tokens: dict[str, Any]) -> None:
                 with Session(db_engine) as token_db:
-                    if not lock_held:
-                        token_db.execute(
-                            text("SELECT pg_advisory_xact_lock(:key)"),
-                            {"key": TIDAL_TOKEN_LOCK_KEY},
+                    _apply_lock_timeout(token_db, deadline)
+                    try:
+                        if not lock_held:
+                            token_db.execute(
+                                text("SELECT pg_advisory_xact_lock(:key)"),
+                                {"key": TIDAL_TOKEN_LOCK_KEY},
+                            )
+                        token_link = token_db.scalar(
+                            select(Link).where(Link.id == link_id).with_for_update()
                         )
-                    token_link = token_db.scalar(
-                        select(Link).where(Link.id == link_id).with_for_update()
-                    )
+                    except DBAPIError as exc:
+                        if _is_lock_timeout_error(exc):
+                            _raise_lock_timeout(deadline)
+                        raise
                     if token_link is None:
                         raise TidalProviderError("TIDAL link was removed")
                     if token_link.secret != token_state["expected_secret"]:
@@ -555,7 +668,12 @@ def source_for(db: Session, settings: Settings) -> SourceProvider:
             finally:
                 lock_held = False
             provider = TidalSourceProvider(
-                session, persist=persist, engine=engine, app_settings=app_settings
+                session,
+                persist=persist,
+                engine=engine,
+                app_settings=app_settings,
+                max_wait=max_wait,
+                deadline=deadline,
             )
             _install_locked_token_refresh(
                 session,
@@ -564,6 +682,7 @@ def source_for(db: Session, settings: Settings) -> SourceProvider:
                 settings=settings,
                 state=token_state,
                 on_change=provider._sync_token_identity,
+                deadline=deadline,
             )
             return provider
         finally:
@@ -1152,10 +1271,19 @@ class _LimiterBoundary:
     """Shared TIDAL pause/bucket/response accounting boundary."""
 
     def __init__(
-        self, engine: Any | None, app_settings: Any | None = None
+        self,
+        engine: Any | None,
+        app_settings: Any | None = None,
+        *,
+        max_wait: float | None = None,
+        deadline: _WebDeadline | None = None,
     ) -> None:
         self.engine = engine
         self.app_settings = app_settings
+        self.max_wait = max_wait
+        if deadline is None and max_wait is not None:
+            deadline = _WebDeadline(max_wait)
+        self._deadline = deadline
 
     def ensure_not_blocked(self) -> None:
         if self.engine is None:
@@ -1166,15 +1294,36 @@ class _LimiterBoundary:
         if until is not None:
             raise limiter.ProviderBlocked(limiter.TIDAL_PROVIDER, until)
 
-    def admit(self) -> None:
+    def http_timeout(
+        self,
+        timeout: float | tuple[float | None, float | None] | None,
+    ) -> float | tuple[float | None, float | None] | None:
+        return _deadline_http_timeout(timeout, self._deadline)
+
+    def admit(self, *, max_wait: float | None = None) -> None:
         self.ensure_not_blocked()
         if self.engine is not None and self.app_settings is not None:
-            limiter.acquire(
-                self.engine,
-                limiter.TIDAL_API_HOST,
-                rate=float(self.app_settings.tidal_rps),
-                burst=int(self.app_settings.tidal_burst),
-            )
+            deadline = self._deadline
+            if deadline is None and max_wait is not None:
+                deadline = _WebDeadline(max_wait)
+            if deadline is None:
+                limiter.acquire(
+                    self.engine,
+                    limiter.TIDAL_API_HOST,
+                    rate=float(self.app_settings.tidal_rps),
+                    burst=int(self.app_settings.tidal_burst),
+                )
+            else:
+                remaining = deadline.remaining()
+                if remaining <= 0:
+                    raise deadline.blocked()
+                limiter.acquire(
+                    self.engine,
+                    limiter.TIDAL_API_HOST,
+                    rate=float(self.app_settings.tidal_rps),
+                    burst=int(self.app_settings.tidal_burst),
+                    max_wait=remaining,
+                )
             # A pause may have started while waiting for a bucket token.
             self.ensure_not_blocked()
 
@@ -1199,7 +1348,11 @@ class _LimiterBoundary:
                 raise limiter.ProviderBlocked(limiter.TIDAL_PROVIDER, until)
 
 
-def _install_limiter_adapter(session: Any, boundary: _LimiterBoundary) -> bool:
+def _install_limiter_adapter(
+    session: Any,
+    boundary: _LimiterBoundary,
+    max_wait: float | None = None,
+) -> bool:
     request_session = getattr(session, "request_session", None)
     adapters = getattr(request_session, "adapters", None)
     mount = getattr(request_session, "mount", None)
@@ -1208,7 +1361,7 @@ def _install_limiter_adapter(session: Any, boundary: _LimiterBoundary) -> bool:
     if getattr(request_session, "_musicbuddy_limiter_wrapped", False):
         return True
     for prefix, adapter in list(adapters.items()):
-        mount(prefix, _LimiterAdapter(adapter, boundary))
+        mount(prefix, _LimiterAdapter(adapter, boundary, max_wait=max_wait))
     request_session._musicbuddy_limiter_wrapped = True
     return True
 
@@ -1216,9 +1369,15 @@ def _install_limiter_adapter(session: Any, boundary: _LimiterBoundary) -> bool:
 class _LimiterAdapter(BaseAdapter):
     """Requests adapter that applies shared TIDAL admission around each HTTP call."""
 
-    def __init__(self, inner: BaseAdapter, boundary: _LimiterBoundary) -> None:
+    def __init__(
+        self,
+        inner: BaseAdapter,
+        boundary: _LimiterBoundary,
+        max_wait: float | None = None,
+    ) -> None:
         self._inner = inner
         self._boundary = boundary
+        self._max_wait = max_wait
 
     def send(
         self,
@@ -1229,12 +1388,13 @@ class _LimiterAdapter(BaseAdapter):
         cert: str | tuple[str, str] | None = None,
         proxies: dict[str, str] | None = None,
     ) -> Response:
-        self._boundary.admit()
+        self._boundary.admit(max_wait=self._max_wait)
+        effective_timeout = self._boundary.http_timeout(timeout)
         started_at = utcnow()
         response = self._inner.send(
             request,
             stream=stream,
-            timeout=timeout,
+            timeout=effective_timeout,
             verify=verify,
             cert=cert,
             proxies=proxies,
@@ -1265,6 +1425,8 @@ class TidalSourceProvider:
         chunk_size: int = 256 * 1024,
         engine: Any | None = None,
         app_settings: Any | None = None,
+        max_wait: float | None = None,
+        deadline: _WebDeadline | None = None,
     ) -> None:
         self._session = session
         self._persist = persist
@@ -1273,7 +1435,9 @@ class TidalSourceProvider:
         self._chunk_size = chunk_size
         self._engine = engine
         self._app_settings = app_settings
-        self._boundary = _LimiterBoundary(engine, app_settings)
+        self._boundary = _LimiterBoundary(
+            engine, app_settings, max_wait=max_wait, deadline=deadline
+        )
         self._token_identity = _token_identity(tokens_from_tidal_session(session))
         self._http_boundary = self._install_http_boundary() if engine is not None else False
 
@@ -2494,6 +2658,7 @@ __all__ = [
     "TIDAL_CDN_HOSTS",
     "TIDAL_OAUTH_SCOPES",
     "TIDAL_PKCE_REDIRECT_URI",
+    "TIDAL_SOURCE_LOCK_TIMEOUT_SECONDS",
     "TIDAL_TOKEN_LOCK_KEY",
     "TIDAL_TOKEN_URL",
     "TIDAL_TRACK_MAX_BYTES",

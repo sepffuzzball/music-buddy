@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from functools import lru_cache
 from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import Engine, create_engine, select, text
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session, sessionmaker
 
 from musicbuddy.core.config import Settings
@@ -38,7 +40,27 @@ def to_psycopg_conninfo(database_url: str) -> str:
 
 
 def create_engine_from_url(database_url: str) -> Engine:
-    return create_engine(to_sqlalchemy_url(database_url), pool_pre_ping=True, future=True)
+    return create_engine(
+        to_sqlalchemy_url(database_url),
+        pool_pre_ping=True,
+        pool_timeout=10,
+        future=True,
+    )
+
+
+def create_readiness_engine_from_url(database_url: str) -> Engine:
+    return create_engine(
+        to_sqlalchemy_url(database_url),
+        pool_pre_ping=True,
+        pool_size=1,
+        max_overflow=1,
+        pool_timeout=2,
+        connect_args={
+            "connect_timeout": 2,
+            "options": "-c statement_timeout=2000",
+        },
+        future=True,
+    )
 
 
 def make_session_factory(engine: Engine) -> sessionmaker[Session]:
@@ -67,6 +89,7 @@ def run_migrations(database_url: str) -> None:
     command.upgrade(config, "head")
 
 
+@lru_cache(maxsize=1)
 def head_revision() -> str | None:
     script = ScriptDirectory.from_config(alembic_config())
     heads = script.get_heads()
@@ -75,24 +98,28 @@ def head_revision() -> str | None:
     return heads[0]
 
 
+def _revision_on(connection: Connection) -> str | None:
+    exists = connection.execute(
+        text("SELECT to_regclass('public.alembic_version') IS NOT NULL")
+    ).scalar_one()
+    if not exists:
+        return None
+    return connection.execute(
+        text("SELECT version_num FROM alembic_version")
+    ).scalar_one_or_none()
+
+
 def current_revision(engine: Engine) -> str | None:
     with engine.connect() as connection:
-        exists = connection.execute(
-            text("SELECT to_regclass('public.alembic_version') IS NOT NULL")
-        ).scalar_one()
-        if not exists:
-            return None
-        return connection.execute(
-            text("SELECT version_num FROM alembic_version")
-        ).scalar_one_or_none()
+        return _revision_on(connection)
 
 
 def check_ready(engine: Engine) -> tuple[bool, bool]:
-    """Return (database_ok, migrations_current)."""
+    """Return (database_ok, migrations_current) using one connection."""
     try:
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
-        current = current_revision(engine)
+            current = _revision_on(connection)
         head = head_revision()
         return True, current is not None and current == head
     except Exception:
