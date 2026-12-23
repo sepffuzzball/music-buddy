@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -21,6 +22,17 @@ from musicbuddy.db.session import create_engine_from_url, make_session_factory
 from musicbuddy.jobs import control, monitor, scheduler, worker
 from musicbuddy.jobs.registry import PRIORITY
 from musicbuddy.providers.tidal import TidalNotLinkedError
+
+
+def _wait_try_become_leader(conn: Any, timeout: float = 5.0) -> bool:
+    """Poll until the advisory lock is acquirable after a backend disconnect."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if scheduler.try_become_leader(conn) is True:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
 
 
 @pytest.fixture
@@ -46,7 +58,7 @@ def test_leader_lock_is_exclusive_across_two_connections(database_url: str) -> N
                 assert scheduler.holds_leader_lock(conn2) is False
         engine1.dispose()
         with engine2.connect() as conn3:
-            assert scheduler.try_become_leader(conn3) is True
+            assert _wait_try_become_leader(conn3) is True
     finally:
         engine1.dispose()
         engine2.dispose()
@@ -425,7 +437,7 @@ def test_leader_election_enqueues_startup_plex_poll_once(database_url: str) -> N
             assert scheduler.try_become_leader(first) is True
         first_engine.dispose()
         with second_engine.connect() as second:
-            assert scheduler.try_become_leader(second) is True
+            assert _wait_try_become_leader(second) is True
         second_engine.dispose()
 
         with check_engine.connect() as check:
