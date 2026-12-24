@@ -696,6 +696,10 @@ test("Enter on a result opens the review; repeated Enter never links", async ({
   const arrival = await radiohead.evaluate(
     (button) =>
       new Promise<{ busy: boolean; disabled: boolean }>((resolve, reject) => {
+        if (!(button instanceof HTMLButtonElement)) {
+          reject(new Error("Expected a match result button"))
+          return
+        }
         const panel = button.closest("[role=dialog]")
         if (!panel) {
           reject(new Error("No match dialog"))
