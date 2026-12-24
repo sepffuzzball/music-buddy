@@ -1,12 +1,18 @@
-import { describe, expect, it } from "vitest"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+import { describe, expect, it, vi } from "vitest"
 
 import {
   ApiError,
   createApiClient,
+  queryKeys,
   retryAfterSeconds,
+  type Session,
   type Transport,
 } from "@/api"
 import { previewErrorText } from "@/components/artist-resync"
+import { libraryKeys, useMatchTidalArtist } from "@/hooks/use-library"
 import { groupByKind, kindCounts } from "@/lib/monitoring"
 import {
   createLibraryTransport,
@@ -60,6 +66,20 @@ describe("artist API client", () => {
       "GET /api/artists/7",
       "GET /api/artists/7/tidal",
     ])
+  })
+
+  it("posts an explicit TIDAL match for a library artist", async () => {
+    const calls: string[] = []
+    const transport: Transport = async (path, init) => {
+      calls.push(`${init.method} ${path} ${init.body ?? ""}`.trim())
+      return new Response(JSON.stringify({ id: 7, tidal_id: "3100" }))
+    }
+    const api = createApiClient(transport)
+    await expect(api.matchTidalArtist(7, "3100")).resolves.toEqual({
+      id: 7,
+      tidal_id: "3100",
+    })
+    expect(calls).toEqual(['POST /api/artists/7/tidal {"tidal_id":"3100"}'])
   })
 })
 
@@ -190,6 +210,275 @@ describe("demo artist endpoints", () => {
   it("starts empty in the empty scenario", async () => {
     const { api } = sim("empty")
     expect(await api.artists()).toEqual({ items: [], total: 0 })
+  })
+})
+
+describe("demo explicit TIDAL match", () => {
+  const client = (store = memoryStore(), role: "admin" | "member" = "admin") =>
+    createApiClient(
+      createLibraryTransport({
+        seed: "demo",
+        store,
+        key: "k",
+        role: () => role,
+        userId: () => (role === "admin" ? 1 : 2),
+      })
+    )
+
+  const localArtist = async (api: ReturnType<typeof client>, name: string) => {
+    const { items } = await api.artists({ q: name })
+    return items.find((a) => a.name === name)!
+  }
+
+  const catalogArtist = async (
+    api: ReturnType<typeof client>,
+    name: string
+  ) => {
+    const { artists } = await api.searchCatalog(name)
+    return artists.find((a) => a.name === name)!
+  }
+
+  const stateOf = (store: KeyValueStore) =>
+    JSON.parse(store.getItem("k")!) as LibrarySimState
+
+  it("finds Marigold Choir and its coverless release in catalog search", async () => {
+    const { api } = sim()
+    const { artists, albums } = await api.searchCatalog(UNLINKED_DEMO_ARTIST)
+    expect(artists).toContainEqual(
+      expect.objectContaining({ name: UNLINKED_DEMO_ARTIST })
+    )
+    expect(albums).toEqual([
+      expect.objectContaining({
+        title: "Songs from the Hayloft",
+        artist: UNLINKED_DEMO_ARTIST,
+        cover: null,
+      }),
+    ])
+    // Only the local library release exists; catalog search adds nothing.
+    expect(
+      (await api.library({ q: "Songs from the Hayloft" })).albums
+    ).toHaveLength(1)
+  })
+
+  it("links an unmonitored artist and changes only its tidal_id", async () => {
+    const store = memoryStore()
+    const api = client(store)
+    const marigold = await localArtist(api, UNLINKED_DEMO_ARTIST)
+    const target = await catalogArtist(api, UNLINKED_DEMO_ARTIST)
+    const beforeDetail = await api.artist(marigold.id)
+    const before = stateOf(store)
+
+    await expect(api.matchTidalArtist(marigold.id, target.id)).resolves.toEqual(
+      { id: marigold.id, tidal_id: target.id }
+    )
+
+    const after = stateOf(store)
+    expect(after.artists).toEqual(
+      before.artists.map((a) =>
+        a.id === marigold.id ? { ...a, tidal_id: target.id } : a
+      )
+    )
+    expect(after.albums).toEqual(before.albums)
+    expect(after.jobs).toEqual(before.jobs)
+    expect(after.artists.find((a) => a.id === marigold.id)).toMatchObject({
+      name: UNLINKED_DEMO_ARTIST,
+      tidal_id: target.id,
+      monitored: false,
+      policy: "all",
+      release_types: beforeDetail.artist.release_types,
+    })
+    const detail = await api.artist(marigold.id)
+    expect(detail.artist.name).toBe(UNLINKED_DEMO_ARTIST)
+    expect(detail.owned).toEqual(beforeDetail.owned)
+    expect(detail.missing).toEqual(beforeDetail.missing)
+    expect(detail.upcoming).toEqual(beforeDetail.upcoming)
+    expect(
+      after.albums.filter((a) => a.title === "Songs from the Hayloft")
+    ).toHaveLength(1)
+  })
+
+  it("links a monitored artist without changing monitoring or local albums", async () => {
+    const store = memoryStore()
+    const api = client(store)
+    const marigold = await localArtist(api, UNLINKED_DEMO_ARTIST)
+    const target = await catalogArtist(api, UNLINKED_DEMO_ARTIST)
+    patch(store, (s) => {
+      const a = s.artists.find((x) => x.id === marigold.id)!
+      a.monitored = true
+      a.policy = "future"
+      a.release_types = ["single"]
+    })
+    const beforeDetail = await api.artist(marigold.id)
+    const before = stateOf(store)
+
+    await api.matchTidalArtist(marigold.id, target.id)
+
+    const after = stateOf(store)
+    expect(after.artists).toEqual(
+      before.artists.map((a) =>
+        a.id === marigold.id ? { ...a, tidal_id: target.id } : a
+      )
+    )
+    expect(after.albums).toEqual(before.albums)
+    expect(after.jobs).toEqual(before.jobs)
+    expect(after.artists.find((a) => a.id === marigold.id)).toMatchObject({
+      name: UNLINKED_DEMO_ARTIST,
+      tidal_id: target.id,
+      monitored: true,
+      policy: "future",
+      release_types: ["single"],
+    })
+    const detail = await api.artist(marigold.id)
+    expect(detail.owned).toEqual(beforeDetail.owned)
+    expect(detail.missing).toEqual(beforeDetail.missing)
+    expect(detail.upcoming).toEqual(beforeDetail.upcoming)
+  })
+
+  it("is idempotent when the same link is posted again", async () => {
+    const store = memoryStore()
+    const api = client(store)
+    const marigold = await localArtist(api, UNLINKED_DEMO_ARTIST)
+    const target = await catalogArtist(api, UNLINKED_DEMO_ARTIST)
+    const first = await api.matchTidalArtist(marigold.id, target.id)
+    const saved = store.getItem("k")
+
+    await expect(api.matchTidalArtist(marigold.id, target.id)).resolves.toEqual(
+      first
+    )
+    expect(store.getItem("k")).toBe(saved)
+  })
+
+  it("answers 409 for a different link or a TIDAL id linked elsewhere", async () => {
+    const api = client()
+    const marigold = await localArtist(api, UNLINKED_DEMO_ARTIST)
+    const radiohead = await localArtist(api, "Radiohead")
+    const marigoldTarget = await catalogArtist(api, UNLINKED_DEMO_ARTIST)
+    const radioheadTarget = await catalogArtist(api, "Radiohead")
+
+    const relink = await api
+      .matchTidalArtist(radiohead.id, marigoldTarget.id)
+      .catch((e: unknown) => e)
+    expect(relink).toMatchObject({
+      status: 409,
+      message:
+        "This library artist is already linked to a different TIDAL artist.",
+    })
+
+    const reuse = await api
+      .matchTidalArtist(marigold.id, radioheadTarget.id)
+      .catch((e: unknown) => e)
+    expect(reuse).toMatchObject({
+      status: 409,
+      message: "This TIDAL artist is already linked to another library artist.",
+    })
+    expect((await api.artist(marigold.id)).artist.tidal_id).toBeNull()
+    expect((await api.artist(radiohead.id)).artist.tidal_id).toBe(
+      radioheadTarget.id
+    )
+  })
+
+  it("answers 404 for a missing library artist or unknown TIDAL artist", async () => {
+    const api = client()
+    const marigold = await localArtist(api, UNLINKED_DEMO_ARTIST)
+    await expect(api.matchTidalArtist(99_999, "3100")).rejects.toMatchObject({
+      status: 404,
+    })
+    await expect(
+      api.matchTidalArtist(marigold.id, "99999999")
+    ).rejects.toMatchObject({ status: 404 })
+    expect((await api.artist(marigold.id)).artist.tidal_id).toBeNull()
+  })
+
+  it("accepts only a canonical positive string tidal_id", async () => {
+    const api = client()
+    const marigold = await localArtist(api, UNLINKED_DEMO_ARTIST)
+    for (const tidalId of [
+      "0",
+      "0123",
+      " 123",
+      "123 ",
+      "",
+      "12a",
+      "-1",
+      "1.5",
+      123 as unknown as string,
+    ]) {
+      await expect(
+        api.matchTidalArtist(marigold.id, tidalId)
+      ).rejects.toMatchObject({ status: 422 })
+    }
+    expect((await api.artist(marigold.id)).artist.tidal_id).toBeNull()
+  })
+
+  it("is admin only", async () => {
+    const store = memoryStore()
+    const admin = client(store)
+    const marigold = await localArtist(admin, UNLINKED_DEMO_ARTIST)
+    const target = await catalogArtist(admin, UNLINKED_DEMO_ARTIST)
+    const member = client(store, "member")
+    await expect(
+      member.matchTidalArtist(marigold.id, target.id)
+    ).rejects.toMatchObject({ status: 403 })
+    expect((await admin.artist(marigold.id)).artist.tidal_id).toBeNull()
+  })
+
+  it("requires the shared download account and reports TIDAL rate limits", async () => {
+    const store = memoryStore()
+    const api = client(store)
+    const marigold = await localArtist(api, UNLINKED_DEMO_ARTIST)
+    const target = await catalogArtist(api, UNLINKED_DEMO_ARTIST)
+    patch(store, (s) => {
+      s.tidal.download = false
+    })
+    await expect(
+      api.matchTidalArtist(marigold.id, target.id)
+    ).rejects.toMatchObject({ status: 400 })
+
+    patch(store, (s) => {
+      s.tidal.download = true
+      s.providers = s.providers.map((p) =>
+        p.provider === "tidal"
+          ? { ...p, blocked_until: new Date(Date.now() + 60_000).toISOString() }
+          : p
+      )
+    })
+    const error = (await api
+      .matchTidalArtist(marigold.id, target.id)
+      .catch((e: unknown) => e)) as ApiError
+    expect(error).toBeInstanceOf(ApiError)
+    expect(error.status).toBe(503)
+    expect(error.retryAfter).toBeGreaterThan(0)
+    expect((await api.artist(marigold.id)).artist.tidal_id).toBeNull()
+  })
+
+  it("reads TIDAL extras from the linked ID, not the local display name", async () => {
+    const store = memoryStore()
+    const api = client(store)
+    const marigold = await localArtist(api, UNLINKED_DEMO_ARTIST)
+    const tame = await localArtist(api, "Tame Impala")
+    const tameTidalId = tame.tidal_id!
+    patch(store, (s) => {
+      s.artists.find((a) => a.id === tame.id)!.tidal_id = null
+    })
+
+    await api.matchTidalArtist(marigold.id, tameTidalId)
+
+    const detail = await api.artist(marigold.id)
+    expect(detail.artist.name).toBe(UNLINKED_DEMO_ARTIST)
+    expect(detail.artist.tidal_id).toBe(tameTidalId)
+    const extras = await api.artistTidal(marigold.id)
+    expect(extras.linked).toBe(true)
+    expect(extras.bio).toMatch(/Perth/)
+    expect(extras.image).toBe("/art/currents.jpg")
+    expect(extras.top_tracks.length).toBeGreaterThan(3)
+    expect(extras.tidal_url).toContain(tameTidalId)
+    // The rest of the demo, including shelf artists, stays as before.
+    const [shelf] = (await api.artists({ q: "Amber Static" })).items
+    expect(await api.artistTidal(shelf!.id)).toMatchObject({
+      linked: true,
+      bio: null,
+      top_tracks: [],
+    })
   })
 })
 
@@ -602,6 +891,103 @@ describe("re-sync preview from TIDAL", () => {
     expect(previewErrorText(error)).toBe(
       "TIDAL is busy right now. Try again in about 2 minutes."
     )
+  })
+})
+
+describe("useMatchTidalArtist", () => {
+  function setup(matchStatus = 200) {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+    })
+    const session: Session = {
+      user: { id: 1, name: "Admin", role: "admin", theme: "light" },
+      csrf: "t",
+      demo: false,
+      bootstrap: false,
+    }
+    queryClient.setQueryData(queryKeys.session, session)
+    const library = libraryKeys.library("live", 1)
+    const refreshed = [
+      [...library, "snapshot"],
+      [...library, "pages", ""],
+      [...library, "artist", 7],
+      [...library, "artists", ""],
+      ["artists", 1, "live", 7, "tidal"],
+    ] as const
+    for (const key of refreshed) queryClient.setQueryData(key, {})
+    const untouched = libraryKeys.wanted("live", 1)
+    queryClient.setQueryData(untouched, {})
+    let hook: ReturnType<typeof useMatchTidalArtist> | undefined
+    function Probe() {
+      hook = useMatchTidalArtist()
+      return null
+    }
+    renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(Probe)
+      )
+    )
+    const fetchMock = vi.fn(async () => {
+      const body =
+        matchStatus === 200
+          ? { id: 7, tidal_id: "3100" }
+          : {
+              detail:
+                "This library artist is already linked to a different TIDAL artist.",
+            }
+      return new Response(JSON.stringify(body), {
+        status: matchStatus,
+        headers: { "Content-Type": "application/json" },
+      })
+    })
+    const invalidated = (key: readonly unknown[]) =>
+      queryClient.getQueryState(key)?.isInvalidated === true
+    return { hook: hook!, fetchMock, refreshed, untouched, invalidated }
+  }
+
+  it("invalidates the library and that artist's TIDAL extras on success", async () => {
+    const { hook, fetchMock, refreshed, untouched, invalidated } = setup()
+    const original = globalThis.fetch
+    globalThis.fetch = fetchMock as typeof fetch
+    try {
+      await expect(
+        hook.mutateAsync({ artistId: 7, tidalId: "3100" })
+      ).resolves.toEqual({ id: 7, tidal_id: "3100" })
+    } finally {
+      globalThis.fetch = original
+    }
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/artists/7/tidal",
+      expect.objectContaining({ method: "POST", body: '{"tidal_id":"3100"}' })
+    )
+    for (const key of refreshed)
+      expect(invalidated(key), String(key)).toBe(true)
+    expect(invalidated(untouched)).toBe(false)
+  })
+
+  it("invalidates the same keys on 409 and leaves the error to the caller", async () => {
+    const { hook, fetchMock, refreshed, untouched, invalidated } = setup(409)
+    const original = globalThis.fetch
+    globalThis.fetch = fetchMock as typeof fetch
+    let error: unknown
+    try {
+      await hook.mutateAsync({ artistId: 7, tidalId: "3100" }).catch((e) => {
+        error = e
+      })
+    } finally {
+      globalThis.fetch = original
+    }
+    expect(error).toBeInstanceOf(ApiError)
+    expect(error).toMatchObject({
+      status: 409,
+      message:
+        "This library artist is already linked to a different TIDAL artist.",
+    })
+    for (const key of refreshed)
+      expect(invalidated(key), String(key)).toBe(true)
+    expect(invalidated(untouched)).toBe(false)
   })
 })
 

@@ -167,13 +167,20 @@ export function useTidalStatus({ enabled = true }: { enabled?: boolean } = {}) {
   })
 }
 
-export function useCatalogSearch(q: string) {
+/**
+ * `minLength` 1 is for matching a library artist, whose name may be one
+ * character; general search keeps 2. An empty query never searches.
+ */
+export function useCatalogSearch(
+  q: string,
+  { minLength = 2 }: { minLength?: 1 | 2 } = {}
+) {
   const { client, mode, userId } = useLibraryClient()
   const query = q.trim()
   return useQuery({
     queryKey: libraryKeys.catalog(mode, userId, query),
     queryFn: () => client.searchCatalog(query),
-    enabled: query.length >= 2,
+    enabled: query.length >= minLength,
     staleTime: 60_000,
     retry: false,
     placeholderData: keepPreviousData,
@@ -298,6 +305,35 @@ export function useArtistTidal(id: number | null, enabled = true) {
     enabled: id !== null && enabled,
     staleTime: 5 * 60_000,
     retry: false,
+  })
+}
+
+/**
+ * Admin: link a library artist to a TIDAL artist. Leaves monitoring, policy
+ * and local albums alone. Errors (including 409 conflicts) go to the caller;
+ * a 409 still refreshes the library so another tab's link shows.
+ */
+export function useMatchTidalArtist() {
+  const { client, mode, userId } = useLibraryClient()
+  const queryClient = useQueryClient()
+  const invalidate = (artistId: number) =>
+    Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: libraryKeys.library(mode, userId),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: ["artists", userId, mode, artistId, "tidal"],
+      }),
+    ])
+  return useMutation({
+    mutationFn: (vars: { artistId: number; tidalId: string }) =>
+      client.matchTidalArtist(vars.artistId, vars.tidalId),
+    onSuccess: (_result, vars) => invalidate(vars.artistId),
+    onError: async (error, vars) => {
+      if (error instanceof ApiError && error.status === 409) {
+        await invalidate(vars.artistId)
+      }
+    },
   })
 }
 

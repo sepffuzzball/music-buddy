@@ -734,6 +734,7 @@ const coverlessCatalog = [
   ["The Slow Rush", "Tame Impala", 2020, 12],
   ["Con Todo El Mundo", "Khruangbin", 2018, 10],
   ["Innerspeaker", "Tame Impala", 2010, 11],
+  ["Songs from the Hayloft", "Marigold Choir", 2016, 11],
 ] as const
 
 function buildCatalog() {
@@ -1437,7 +1438,12 @@ function artistTidal(artist: LibraryArtist): ArtistTidal {
       tidal_url: null,
     }
   }
-  const extras = DEMO_ARTIST_EXTRAS[artist.name]
+  // Extras follow the linked TIDAL id, even when its name differs from the
+  // library display name; the library name itself is never changed here.
+  const linked = demoCatalog.artists.find((a) => a.id === artist.tidal_id)
+  const extras = linked
+    ? DEMO_ARTIST_EXTRAS[linked.name]
+    : DEMO_ARTIST_EXTRAS[artist.name]
   return {
     linked: true,
     image: extras?.image ?? null,
@@ -2781,6 +2787,7 @@ function isAdminOnly(
     pathname === "/api/tidal/complete" ||
     pathname === "/api/tidal/download" ||
     pathname.startsWith("/api/library/review/") ||
+    /^\/api\/artists\/\d+\/tidal$/.test(pathname) ||
     (pathname === "/api/tidal/connect" && body.kind === "download")
   )
 }
@@ -2966,6 +2973,54 @@ function handleLibrary(
     return { status: 200, body: artistTidal(artist) }
   }
 
+  if ((m = route.match(/^POST \/api\/artists\/(\d+)\/tidal$/))) {
+    const artist = state.artists.find((a) => a.id === Number(m![1]))
+    if (!artist) throw new SimError(404, "Artist not found")
+    const tidalId = body.tidal_id
+    if (typeof tidalId !== "string" || !/^[1-9]\d*$/.test(tidalId)) {
+      throw new SimError(422, "tidal_id must be a positive TIDAL artist id")
+    }
+    if (artist.tidal_id === tidalId) {
+      return { status: 200, body: { id: artist.id, tidal_id: tidalId } }
+    }
+    if (artist.tidal_id !== null) {
+      throw new SimError(
+        409,
+        "This library artist is already linked to a different TIDAL artist."
+      )
+    }
+    if (!state.tidal.download) {
+      throw new SimError(
+        400,
+        "Link the shared TIDAL download account to match artists."
+      )
+    }
+    const tidal = state.providers.find((p) => p.provider === "tidal")
+    const until = tidal?.blocked_until
+      ? new Date(tidal.blocked_until).getTime()
+      : 0
+    if (until > Date.now()) {
+      const error = new SimError(
+        503,
+        "TIDAL is busy right now. Try again in a little while."
+      )
+      error.retryAfter = Math.ceil((until - Date.now()) / 1000)
+      throw error
+    }
+    if (!demoCatalog.artists.some((a) => a.id === tidalId)) {
+      throw new SimError(404, "Artist not found on TIDAL")
+    }
+    if (
+      state.artists.some((a) => a.id !== artist.id && a.tidal_id === tidalId)
+    ) {
+      throw new SimError(
+        409,
+        "This TIDAL artist is already linked to another library artist."
+      )
+    }
+    artist.tidal_id = tidalId
+    return { status: 200, body: { id: artist.id, tidal_id: tidalId } }
+  }
   if ((m = route.match(/^GET \/api\/artists\/(\d+)\/resync$/))) {
     const artist = state.artists.find((a) => a.id === Number(m![1]))
     if (!artist) throw new SimError(404, "Artist not found")
@@ -3162,7 +3217,7 @@ function handleLibrary(
       if (sameName.length > 1) {
         throw new SimError(
           409,
-          `${sameName.length} library artists are called ${name}. Monitor the right one from the Library's Artists tab instead.`
+          `Several library artists are named ${name}. An admin can use Match on TIDAL on the correct row in Library > Artists.`
         )
       }
       artist = sameName[0]

@@ -2845,7 +2845,13 @@ def _store_downloaded_album(
             and artist_tidal_id
             and not artist.tidal_id
         ):
-            artist.tidal_id = artist_tidal_id
+            # Re-read the identity under a row lock so a manual link committed
+            # after lookup is not overwritten by the download candidate.
+            db.refresh(
+                artist, attribute_names=["tidal_id"], with_for_update=True
+            )
+            if not artist.tidal_id:
+                artist.tidal_id = artist_tidal_id
 
         album = db.execute(
             select(Album)

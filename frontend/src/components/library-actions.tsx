@@ -354,7 +354,7 @@ function Heading({ children }: { children: React.ReactNode }) {
   )
 }
 
-function Hint({ children }: { children: React.ReactNode }) {
+export function Hint({ children }: { children: React.ReactNode }) {
   return (
     <p className="py-10 text-center text-sm text-muted-foreground">
       {children}
@@ -363,7 +363,7 @@ function Hint({ children }: { children: React.ReactNode }) {
 }
 
 /** Catalog search runs on the shared download account, never a personal one. */
-function NotLinked({ onNavigate }: { onNavigate: () => void }) {
+export function NotLinked({ onNavigate }: { onNavigate: () => void }) {
   const user = useCurrentUser()
   return (
     <Alert className="mt-3">

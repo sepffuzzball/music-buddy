@@ -420,7 +420,16 @@ test("Show discography loads it without scrolling", async ({ page }) => {
   ).toBeVisible()
 })
 
-test("an artist without a TIDAL match offers Find on TIDAL", async ({
+const matchDialog = (page: Page, name: string) =>
+  page.getByRole("dialog", { name: `Match ${name} on TIDAL` })
+
+/** A search result in the match dialog, named by artist and TIDAL ID. */
+const matchResult = (page: Page, local: string, tidalName: string) =>
+  matchDialog(page, local).getByRole("button", {
+    name: new RegExp(`^Review ${tidalName}, TIDAL ID \\d+$`),
+  })
+
+test("an unmatched artist offers Match on TIDAL to admins, not Re-sync", async ({
   page,
 }) => {
   await seed(page)
@@ -432,12 +441,436 @@ test("an artist without a TIDAL match offers Find on TIDAL", async ({
       name: /Songs from the Hayloft/,
     })
   ).toBeVisible()
+  // The general search is replaced by the explicit match for admins.
+  await expect(page.getByRole("button", { name: "Find on TIDAL" })).toHaveCount(
+    0
+  )
+  // Re-sync needs a TIDAL artist, so it isn't offered until one is linked.
+  await expect(
+    page.getByRole("button", { name: "More actions for Marigold Choir" })
+  ).toHaveCount(0)
+  await expect(
+    page.getByRole("button", { name: "Monitor Marigold Choir" })
+  ).toBeVisible()
+
+  await page.getByRole("button", { name: "Match on TIDAL" }).click()
+  const dialog = matchDialog(page, "Marigold Choir")
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByText(/files and monitoring stay/i)).toBeVisible()
+  await expect(
+    dialog.getByRole("searchbox", { name: "Search TIDAL artists" })
+  ).toHaveValue("Marigold Choir")
+  // Artists only: no album rows and nothing to download from here.
+  await expect(
+    matchResult(page, "Marigold Choir", "Marigold Choir")
+  ).toBeVisible()
+  await expect(dialog.getByRole("button", { name: /^Download/ })).toHaveCount(0)
+  await expect(dialog.getByRole("button", { name: /^Monitor/ })).toHaveCount(0)
+})
+
+for (const theme of ["light", "dark"] as const) {
+  test(`${theme}: monitor from the row, then match the same artist explicitly`, async ({
+    page,
+  }, info) => {
+    await seed(page, theme)
+    await page.goto("/library")
+    await page
+      .getByRole("searchbox", { name: "Filter library" })
+      .fill("Marigold Choir")
+    const panel = page.getByRole("tabpanel", { name: "Artists" })
+    await panel.getByRole("button", { name: "Monitor Marigold Choir" }).click()
+    const monitor = page.getByRole("dialog", { name: "Monitor Marigold Choir" })
+    await monitor.getByRole("button", { name: "Monitor", exact: true }).click()
+    await expect(monitor).toHaveCount(0)
+    await expect(
+      panel.getByRole("button", {
+        name: "Monitoring settings for Marigold Choir",
+      })
+    ).toBeVisible()
+    // Monitoring doesn't link it: the row still offers the match.
+    await expect(
+      panel.getByRole("button", { name: "Match Marigold Choir on TIDAL" })
+    ).toBeVisible()
+
+    await panel.getByRole("link", { name: /^Marigold Choir/ }).click()
+    await expect(heading(page, "Marigold Choir")).toBeVisible()
+    const url = page.url()
+    await expect(
+      page.getByRole("button", {
+        name: "Monitoring settings for Marigold Choir",
+      })
+    ).toBeVisible()
+    await page.getByRole("button", { name: "Match on TIDAL" }).click()
+    const dialog = matchDialog(page, "Marigold Choir")
+    await expect(
+      dialog.getByRole("searchbox", { name: "Search TIDAL artists" })
+    ).toHaveValue("Marigold Choir")
+    const result = matchResult(page, "Marigold Choir", "Marigold Choir")
+    await expect(result).toBeVisible()
+    await noHorizontalOverflow(page)
+    await page.screenshot({ path: info.outputPath("match-results.png") })
+
+    // Choosing only reviews; nothing is linked yet.
+    await result.click()
+    const review = dialog.getByRole("region", { name: "Review the match" })
+    await expect(review).toContainText("Marigold Choir")
+    await expect(review.getByText(/^TIDAL ID \d+$/)).toBeVisible()
+    await expect(
+      review
+        .getByRole("list", { name: "Releases on TIDAL" })
+        .getByText(/Songs from the Hayloft/)
+    ).toBeVisible()
+    await expect(dialog.getByRole("button", { name: /^Download/ })).toHaveCount(
+      0
+    )
+    const link = dialog.getByRole("button", { name: "Link artist" })
+    await expect(link).toBeInViewport()
+    await noHorizontalOverflow(page)
+    await page.screenshot({ path: info.outputPath("match-review.png") })
+
+    await link.click()
+    await expect(dialog).toHaveCount(0)
+    await expect(page.getByText("Linked Marigold Choir to TIDAL")).toBeVisible()
+    expect(page.url()).toBe(url)
+    await expect(heading(page, "Marigold Choir")).toBeVisible()
+    await expect(
+      page.getByRole("button", { name: "Match on TIDAL" })
+    ).toHaveCount(0)
+    // Linked: Re-sync is back, monitoring and files are untouched.
+    await expect(
+      page.getByRole("button", { name: "More actions for Marigold Choir" })
+    ).toBeVisible()
+    await expect(
+      page.getByRole("button", {
+        name: "Monitoring settings for Marigold Choir",
+      })
+    ).toBeVisible()
+
+    await page.reload()
+    await expect(heading(page, "Marigold Choir")).toBeVisible()
+    await expect(
+      section(page, "In your library").getByRole("button", {
+        name: /Songs from the Hayloft/,
+      })
+    ).toBeVisible()
+    await expect(
+      page.getByRole("button", {
+        name: "Monitoring settings for Marigold Choir",
+      })
+    ).toBeVisible()
+    await expect(
+      page.getByRole("link", { name: /Open in TIDAL/ })
+    ).toBeVisible()
+    await expect(
+      page.getByRole("button", { name: "Match on TIDAL" })
+    ).toHaveCount(0)
+  })
+}
+
+test("matching from an unmonitored row can be reviewed and cancelled", async ({
+  page,
+}) => {
+  await seed(page)
+  await page.goto("/library")
+  await page
+    .getByRole("searchbox", { name: "Filter library" })
+    .fill("Marigold Choir")
+  const panel = page.getByRole("tabpanel", { name: "Artists" })
+  const trigger = panel.getByRole("button", {
+    name: "Match Marigold Choir on TIDAL",
+  })
+  await expect(
+    panel.getByRole("button", { name: "Monitor Marigold Choir" })
+  ).toBeVisible()
+  // Linked artists have nothing to match.
+  await page
+    .getByRole("searchbox", { name: "Filter library" })
+    .fill("Radiohead")
+  await expect(panel.getByRole("link", { name: /^Radiohead/ })).toBeVisible()
+  await expect(panel.getByRole("button", { name: /^Match / })).toHaveCount(0)
+  await page
+    .getByRole("searchbox", { name: "Filter library" })
+    .fill("Marigold Choir")
+
+  await trigger.click()
+  const dialog = matchDialog(page, "Marigold Choir")
+  await matchResult(page, "Marigold Choir", "Marigold Choir").click()
+  await dialog.getByRole("button", { name: "Back to results" }).click()
+  await expect(
+    dialog.getByRole("searchbox", { name: "Search TIDAL artists" })
+  ).toHaveValue("Marigold Choir")
+  await matchResult(page, "Marigold Choir", "Marigold Choir").click()
+  await dialog.getByRole("button", { name: "Cancel" }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(trigger).toBeFocused()
+
+  // Nothing changed.
+  await page.reload()
+  await expect(
+    panel.getByRole("button", { name: "Match Marigold Choir on TIDAL" })
+  ).toBeVisible()
+  await expect(
+    panel.getByRole("button", { name: "Monitor Marigold Choir" })
+  ).toBeVisible()
+})
+
+test("a TIDAL artist already linked elsewhere shows the conflict inline", async ({
+  page,
+}) => {
+  await seed(page)
+  await openArtist(page, "Marigold Choir")
+  await page.getByRole("button", { name: "Match on TIDAL" }).click()
+  const dialog = matchDialog(page, "Marigold Choir")
+  const box = dialog.getByRole("searchbox", { name: "Search TIDAL artists" })
+  const marigold = matchResult(page, "Marigold Choir", "Marigold Choir")
+  // The prefilled search has settled before the query changes.
+  await expect(marigold).toBeEnabled()
+  await box.fill("Radiohead")
+  // From here the old result is never choosable: disabled while stale, or
+  // gone once the new results are in. No timing window either way.
+  await expect(marigold.and(page.locator(":enabled"))).toHaveCount(0)
+  // Already-monitored TIDAL artists are listed, not hidden.
+  await matchResult(page, "Marigold Choir", "Radiohead").click()
+  await dialog.getByRole("button", { name: "Link artist" }).click()
+  const conflict = dialog
+    .getByRole("alert")
+    .filter({ hasText: "Couldn't link Marigold Choir" })
+  await expect(conflict).toBeVisible()
+  // The server's 409 detail is shown, with a way forward.
+  await expect(conflict).toContainText(/already/i)
+  await expect(conflict).toContainText("Go back and choose another result.")
+  // Still reviewing the same choice: no silent add, monitor or re-sync.
+  const review = dialog.getByRole("region", { name: "Review the match" })
+  await expect(review).toContainText("Radiohead")
+  await expect(
+    dialog.getByRole("button", { name: "Link artist" })
+  ).toBeEnabled()
+
+  await dialog.getByRole("button", { name: "Back to results" }).click()
+  await box.fill("Marigold Choir")
+  await matchResult(page, "Marigold Choir", "Marigold Choir").click()
+  await expect(conflict).toHaveCount(0)
+  await dialog.getByRole("button", { name: "Link artist" }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(
+    page.getByRole("button", { name: "More actions for Marigold Choir" })
+  ).toBeVisible()
+})
+
+test("Enter on a result opens the review; repeated Enter never links", async ({
+  page,
+}) => {
+  await seed(page)
+  await openArtist(page, "Marigold Choir")
+  await page.getByRole("button", { name: "Match on TIDAL" }).click()
+  const dialog = matchDialog(page, "Marigold Choir")
+  const result = matchResult(page, "Marigold Choir", "Marigold Choir")
+  await expect(result).toBeEnabled()
+  await result.focus()
+  // A held Enter: the first opens the review, the rest land on it while the
+  // release preview is still loading.
+  for (let i = 0; i < 5; i++) await page.keyboard.press("Enter")
+  const review = dialog.getByRole("region", { name: "Review the match" })
+  await expect(review).toBeFocused()
+  const link = dialog.getByRole("button", { name: "Link artist" })
+  await expect(
+    review
+      .getByRole("list", { name: "Releases on TIDAL" })
+      .getByText(/Songs from the Hayloft/)
+  ).toBeVisible()
+  await expect(link).toBeEnabled()
+  // And once it's ready, Enter on the review still does nothing.
+  for (let i = 0; i < 3; i++) await page.keyboard.press("Enter")
+  await expect(review).toBeFocused()
+  await expect(dialog).toBeVisible()
+  await expect(page.getByText("Linked Marigold Choir to TIDAL")).toHaveCount(0)
+
+  // Before its preview loads, a newly chosen result can't be confirmed.
+  await dialog.getByRole("button", { name: "Back to results" }).click()
+  const box = dialog.getByRole("searchbox", { name: "Search TIDAL artists" })
+  await box.fill("Radiohead")
+  const radiohead = matchResult(page, "Marigold Choir", "Radiohead")
+  await expect(radiohead).toBeEnabled()
+  // The observer is installed before the click and sees the first commit that
+  // mounts the review, before a frame runs or the preview can settle.
+  const arrival = await radiohead.evaluate(
+    (button) =>
+      new Promise<{ busy: boolean; disabled: boolean }>((resolve, reject) => {
+        const panel = button.closest("[role=dialog]")
+        if (!panel) {
+          reject(new Error("No match dialog"))
+          return
+        }
+        const observer = new MutationObserver(() => {
+          const confirm = [
+            ...panel.querySelectorAll<HTMLButtonElement>("button"),
+          ].find((b) => b.textContent?.trim() === "Link artist")
+          const review = panel.querySelector("section[aria-labelledby]")
+          if (!confirm || !review) return
+          observer.disconnect()
+          resolve({
+            busy: review.getAttribute("aria-busy") === "true",
+            disabled: confirm.disabled,
+          })
+        })
+        observer.observe(panel, { childList: true, subtree: true })
+        button.click()
+      })
+  )
+  expect(arrival).toEqual({ busy: true, disabled: true })
+  await expect(link).toBeEnabled()
+
+  await dialog.getByRole("button", { name: "Cancel" }).click()
+  await expect(dialog).toHaveCount(0)
+  await page.reload()
+  await expect(
+    page.getByRole("button", { name: "Match on TIDAL" })
+  ).toBeVisible()
+})
+
+test("a one-letter search finds artists once the prefill is replaced", async ({
+  page,
+}) => {
+  await seed(page)
+  await openArtist(page, "Marigold Choir")
+  await page.getByRole("button", { name: "Match on TIDAL" }).click()
+  const dialog = matchDialog(page, "Marigold Choir")
+  const box = dialog.getByRole("searchbox", { name: "Search TIDAL artists" })
+  await expect(
+    matchResult(page, "Marigold Choir", "Marigold Choir")
+  ).toBeEnabled()
+  await box.fill("")
+  await expect(
+    dialog.getByText("Type the artist's name to search TIDAL.")
+  ).toBeVisible()
+  await box.fill("R")
+  await expect(
+    dialog.getByRole("button", { name: /^Review .+, TIDAL ID \d+$/ }).first()
+  ).toBeEnabled()
+  await expect(dialog.getByText(/at least two letters/)).toHaveCount(0)
+})
+
+test("linked elsewhere meanwhile: shows the detail and only offers Close", async ({
+  page,
+}) => {
+  await seed(page)
+  await openArtist(page, "Marigold Choir")
+  await page.getByRole("button", { name: "Match on TIDAL" }).click()
+  const dialog = matchDialog(page, "Marigold Choir")
+  const result = matchResult(page, "Marigold Choir", "Marigold Choir")
+  await expect(result).toBeEnabled()
+  // Another admin links Marigold Choir to Radiohead's TIDAL profile while
+  // this dialog is open.
+  await page.evaluate(() => {
+    const key = "musicbuddy.demo-library"
+    const state = JSON.parse(sessionStorage.getItem(key)!) as {
+      artists: { name: string; tidal_id: string | null }[]
+    }
+    const radiohead = state.artists.find((a) => a.name === "Radiohead")!
+    state.artists.find((a) => a.name === "Marigold Choir")!.tidal_id =
+      radiohead.tidal_id
+    sessionStorage.setItem(key, JSON.stringify(state))
+  })
+  await result.click()
+  await dialog.getByRole("button", { name: "Link artist" }).click()
+  const alert = dialog
+    .getByRole("alert")
+    .filter({ hasText: "Couldn't link Marigold Choir" })
+  await expect(alert).toContainText(
+    "This library artist is already linked to a different TIDAL artist."
+  )
+  await expect(alert).not.toContainText(/choose another/i)
+  await expect(
+    dialog.getByRole("button", { name: "Link artist" })
+  ).toBeDisabled()
+  await expect(
+    dialog.getByRole("button", { name: "Back to results" })
+  ).toBeDisabled()
+  await dialog
+    .locator("[data-slot=dialog-footer]")
+    .getByRole("button", { name: "Close", exact: true })
+    .click()
+  await expect(dialog).toHaveCount(0)
+  // The page shows the link that won.
+  await expect(
+    page.getByRole("button", { name: "Match on TIDAL" })
+  ).toHaveCount(0)
+})
+
+test("without the download account the match points to Settings", async ({
+  page,
+}) => {
+  await seed(page)
+  await openArtist(page, "Marigold Choir")
+  await patchState(page, { download: false })
+  await page.reload()
+  await page.getByRole("button", { name: "Match on TIDAL" }).click()
+  const dialog = matchDialog(page, "Marigold Choir")
+  await expect(dialog.getByText("TIDAL isn't linked yet")).toBeVisible()
+  await dialog.getByRole("link", { name: "Open Settings" }).click()
+  await expect(page).toHaveURL(/\/settings/)
+})
+
+test("members keep Find on TIDAL and get no match controls", async ({
+  page,
+}) => {
+  await seed(page, "dark", 2)
+  await openArtist(page, "Marigold Choir")
+  await expect(
+    page.getByRole("button", { name: "Match on TIDAL" })
+  ).toHaveCount(0)
+  await expect(page.getByText(/an admin can match/i)).toBeVisible()
   await page.getByRole("button", { name: "Find on TIDAL" }).click()
   const dialog = page.getByRole("dialog", { name: "Search TIDAL" })
   await expect(
     dialog.getByRole("searchbox", { name: "Search TIDAL" })
   ).toHaveValue("Marigold Choir")
+  await page.keyboard.press("Escape")
+
+  await page.goto("/library")
+  await page
+    .getByRole("searchbox", { name: "Filter library" })
+    .fill("Marigold Choir")
+  const panel = page.getByRole("tabpanel", { name: "Artists" })
+  await expect(
+    panel.getByRole("link", { name: /^Marigold Choir/ })
+  ).toBeVisible()
+  await expect(panel.getByRole("button", { name: /^Match / })).toHaveCount(0)
 })
+
+for (const theme of ["light", "dark"] as const) {
+  test(`${theme}: on a phone the match stays compact and its CTA visible`, async ({
+    page,
+  }, info) => {
+    await page.setViewportSize({ width: 375, height: 667 })
+    await seed(page, theme)
+    await page.goto("/library")
+    await page
+      .getByRole("searchbox", { name: "Filter library" })
+      .fill("Marigold Choir")
+    const panel = page.getByRole("tabpanel", { name: "Artists" })
+    const trigger = panel.getByRole("button", {
+      name: "Match Marigold Choir on TIDAL",
+    })
+    await expect(trigger).toBeVisible()
+    await expect(
+      panel.getByRole("link", { name: /^Marigold Choir/ })
+    ).toBeVisible()
+    await noHorizontalOverflow(page)
+    await page.screenshot({ path: info.outputPath("match-row-mobile.png") })
+    await trigger.click()
+    const dialog = matchDialog(page, "Marigold Choir")
+    await matchResult(page, "Marigold Choir", "Marigold Choir").click()
+    await expect(
+      dialog.getByRole("button", { name: "Link artist" })
+    ).toBeInViewport()
+    await expect(
+      dialog.getByRole("button", { name: "Back to results" })
+    ).toBeInViewport()
+    await noHorizontalOverflow(page)
+    await page.screenshot({ path: info.outputPath("match-review-mobile.png") })
+  })
+}
 
 test("without the download account TIDAL sections hide quietly", async ({
   page,

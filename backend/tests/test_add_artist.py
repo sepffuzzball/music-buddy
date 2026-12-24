@@ -258,8 +258,9 @@ def test_add_artist_conflicts_when_several_unlinked_artists_share_name(
     assert response.status_code == 409, response.text
     assert response.json() == {
         "detail": (
-            "Several library artists are named Duplicate; "
-            "monitor the right one from Library > Artists."
+            "Several library artists are named Duplicate. "
+            "An admin can use Match on TIDAL on the correct row in "
+            "Library > Artists."
         )
     }
 

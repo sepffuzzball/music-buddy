@@ -1153,6 +1153,13 @@ export function createApiClient(transport: Transport) {
     artist: (id: number) => request<ArtistDetail>("GET", `/api/artists/${id}`),
     artistTidal: (id: number) =>
       request<ArtistTidal>("GET", `/api/artists/${id}/tidal`),
+    /** Admin: link a library artist to a TIDAL artist, identity only. */
+    matchTidalArtist: (artistId: number, tidalId: string) =>
+      request<{ id: number; tidal_id: string }>(
+        "POST",
+        `/api/artists/${artistId}/tidal`,
+        { tidal_id: tidalId }
+      ),
     /** Admin: what a re-sync from TIDAL would move and download. */
     artistResyncPreview: (id: number) =>
       request<ArtistResyncPreview>("GET", `/api/artists/${id}/resync`),

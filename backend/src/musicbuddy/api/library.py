@@ -596,8 +596,9 @@ def add_artist(
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    f"Several library artists are named {canonical_name}; "
-                    "monitor the right one from Library > Artists."
+                    f"Several library artists are named {canonical_name}. "
+                    "An admin can use Match on TIDAL on the correct row in "
+                    "Library > Artists."
                 ),
             )
         else:

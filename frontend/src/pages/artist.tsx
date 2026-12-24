@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   CircleAlert,
   ExternalLink,
+  Link2,
   MicVocal,
   RotateCw,
 } from "lucide-react"
@@ -17,6 +18,7 @@ import {
   type LibraryAlbum,
 } from "@/api"
 import { AlbumArt } from "@/components/album-art"
+import { MatchTidalDialog } from "@/components/artist-match"
 import { ArtistResync } from "@/components/artist-resync"
 import { useAppUI } from "@/components/app-ui"
 import {
@@ -203,7 +205,16 @@ function Hero({ detail, tidal }: { detail: ArtistDetail; tidal: TidalState }) {
 }
 
 /** Where TIDAL sections would be, when they can't be shown. */
-function TidalNotice({ name, tidal }: { name: string; tidal: TidalState }) {
+function TidalNotice({
+  name,
+  tidal,
+  onMatch,
+}: {
+  name: string
+  tidal: TidalState
+  /** Admins match the artist explicitly; members only search. */
+  onMatch?: () => void
+}) {
   const admin = useCurrentUser().role === "admin"
   if (tidal.kind === "unmatched") {
     return (
@@ -211,10 +222,18 @@ function TidalNotice({ name, tidal }: { name: string; tidal: TidalState }) {
         <p className="flex-1 text-sm text-muted-foreground">
           {name} isn't matched to a TIDAL artist yet, so there's no photo,
           popular tracks or discography here.
+          {!onMatch && " An admin can match them to the right TIDAL artist."}
         </p>
-        <SearchTidalButton variant="outline" size="sm" initialQuery={name}>
-          Find on TIDAL
-        </SearchTidalButton>
+        {onMatch ? (
+          <Button variant="outline" size="sm" onClick={onMatch}>
+            <Link2 data-icon="inline-start" />
+            Match on TIDAL
+          </Button>
+        ) : (
+          <SearchTidalButton variant="outline" size="sm" initialQuery={name}>
+            Find on TIDAL
+          </SearchTidalButton>
+        )}
       </div>
     )
   }
@@ -694,6 +713,7 @@ function ArtistLoaded({ detail }: { detail: ArtistDetail }) {
   const tidal = useTidalState(artist.id, artist.tidal_id)
   const tidalUrl = tidal.kind === "ready" ? tidal.data.tidal_url : null
   const admin = useCurrentUser().role === "admin"
+  const [matchOpen, setMatchOpen] = React.useState(false)
   const target = {
     id: artist.id,
     name: artist.name,
@@ -730,12 +750,19 @@ function ArtistLoaded({ detail }: { detail: ArtistDetail }) {
                 </a>
               </Button>
             )}
-            {admin && <ArtistResync artist={target} />}
+            {/* Re-sync needs a TIDAL artist; until one's linked, match it. */}
+            {admin && artist.tidal_id !== null && (
+              <ArtistResync artist={target} />
+            )}
           </div>
         </PageHeader>
       </div>
       <Hero detail={detail} tidal={tidal} />
-      <TidalNotice name={artist.name} tidal={tidal} />
+      <TidalNotice
+        name={artist.name}
+        tidal={tidal}
+        onMatch={admin ? () => setMatchOpen(true) : undefined}
+      />
       {tidal.kind === "ready" && <PopularTracks data={tidal.data} />}
       <Upcoming items={detail.upcoming} />
       <Missing albums={detail.missing} />
@@ -745,6 +772,13 @@ function ArtistLoaded({ detail }: { detail: ArtistDetail }) {
           tidalId={artist.tidal_id!}
           detail={detail}
           ready={tidal.kind !== "loading"}
+        />
+      )}
+      {admin && (
+        <MatchTidalDialog
+          artist={{ id: artist.id, name: artist.name }}
+          open={matchOpen}
+          onOpenChange={setMatchOpen}
         />
       )}
     </>

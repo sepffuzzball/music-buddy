@@ -7,16 +7,26 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from conftest import bootstrap_login, mutation_headers
+from conftest import (
+    bootstrap_login,
+    complete_plex_callback,
+    get_csrf,
+    mutation_headers,
+    start_plex,
+)
 from fastapi.testclient import TestClient
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from musicbuddy.api import artists as artists_api
 from musicbuddy.core import settings_store
 from musicbuddy.core.artwork import local_art_hash
 from musicbuddy.core.limiter import ProviderBlocked
 from musicbuddy.core.security import utcnow
-from musicbuddy.db.music import Album, Artist, Link, Release, Track
+from musicbuddy.db.music import Album, Artist, Job, Link, Release, Track
+from musicbuddy.jobs import monitor
+from musicbuddy.providers.plex import PlexAccount
 from musicbuddy.providers.tidal import (
     DOWNLOAD_LINK_KEY,
     FakeSourceProvider,
@@ -46,6 +56,97 @@ def _link_download(app: Any) -> None:
                 )
             )
             db.commit()
+
+
+def _member_login(app: Any, fake_provider: Any) -> tuple[TestClient, str, int]:
+    member_client = TestClient(app)
+    _, auth = start_plex(member_client)
+    callback = complete_plex_callback(
+        member_client,
+        fake_provider,
+        auth,
+        PlexAccount(id=222, username="Member"),
+    )
+    assert callback.status_code == 302
+    session = member_client.get("/api/session").json()
+    assert session["user"]["role"] == "member"
+    return member_client, str(session["csrf"]), int(session["user"]["id"])
+
+
+def _admin_headers(
+    client: TestClient, app: Any, *, link_download: bool = True
+) -> dict[str, str]:
+    csrf = _admin_login(client)
+    if link_download:
+        _link_download(app)
+    return mutation_headers(csrf)
+
+
+def _create_artist(app: Any, **overrides: Any) -> int:
+    values: dict[str, Any] = {
+        "name": "Target",
+        "tidal_id": None,
+        "extra": {},
+    }
+    values.update(overrides)
+    with app.state.session_factory() as db:
+        artist = Artist(**values)
+        db.add(artist)
+        db.commit()
+        return int(artist.id)
+
+
+def _post_artist_tidal(
+    client: TestClient,
+    artist_id: int,
+    tidal_id: str,
+    headers: dict[str, str],
+) -> Any:
+    return client.post(
+        f"/api/artists/{artist_id}/tidal",
+        json={"tidal_id": tidal_id},
+        headers=headers,
+    )
+
+
+class _TrackingSourceProvider(FakeSourceProvider):
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.calls: list[tuple[str, int, bool]] = []
+        self.close_calls = 0
+
+    def artist_details(
+        self,
+        artist_tidal_id: str,
+        *,
+        top_tracks_limit: int = 5,
+        include_bio: bool = False,
+    ) -> dict[str, Any] | None:
+        self.calls.append((artist_tidal_id, top_tracks_limit, include_bio))
+        return super().artist_details(
+            artist_tidal_id,
+            top_tracks_limit=top_tracks_limit,
+            include_bio=include_bio,
+        )
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+
+class _FixedDetailsProvider(_TrackingSourceProvider):
+    def __init__(self, details: Any) -> None:
+        super().__init__(artists=[], artist_details={})
+        self.details = details
+
+    def artist_details(
+        self,
+        artist_tidal_id: str,
+        *,
+        top_tracks_limit: int = 5,
+        include_bio: bool = False,
+    ) -> Any:
+        self.calls.append((artist_tidal_id, top_tracks_limit, include_bio))
+        return self.details
 
 
 class _FakeDownloadAuthSession:
@@ -623,7 +724,7 @@ def test_artist_tidal_unlinked_makes_no_provider_call(
         "top_tracks": [],
         "tidal_url": None,
     }
-    assert response.headers["cache-control"] == "private, max-age=300"
+    assert response.headers["cache-control"] == "no-store"
 
 
 def test_artist_tidal_caches_details_and_passes_limit(
@@ -1101,3 +1202,599 @@ def test_artist_tidal_key_lock_timeout_returns_503_and_prunes_locks(
     ok = client.get(f"/api/artists/{artist_id}/tidal")
     assert ok.status_code == 200, ok.text
     assert cache._key_locks == {}
+
+
+@pytest.mark.parametrize("monitored", [False, True])
+def test_post_artist_tidal_links_exact_target_and_preserves_fields(
+    client: TestClient, app: Any, monitored: bool
+) -> None:
+    headers = _admin_headers(client, app)
+    with app.state.session_factory() as db:
+        target = Artist(
+            name="Twin Name",
+            tidal_id=None,
+            mbid="mbid-target",
+            monitored=monitored,
+            policy="future",
+            release_types=["single"],
+            owner_id=77,
+            extra={
+                "note": "keep",
+                "monitored_at": "2026-01-02T03:04:05+00:00",
+            },
+        )
+        duplicate = Artist(
+            name="Twin Name",
+            tidal_id=None,
+            mbid="mbid-duplicate",
+            extra={},
+        )
+        existing_job = Job(kind="existing", status="done", payload={}, extra={})
+        db.add_all([target, duplicate, existing_job])
+        db.flush()
+        album = Album(
+            artist_id=target.id,
+            title="Target Album",
+            kind="album",
+            status="owned",
+            extra={"quality": "lossless"},
+        )
+        db.add(album)
+        db.flush()
+        db.add(
+            Track(
+                album_id=album.id,
+                title="Target Track",
+                path="/library/target/01.flac",
+                confidence=1.0,
+                extra={},
+            )
+        )
+        db.commit()
+        target_id = int(target.id)
+        duplicate_id = int(duplicate.id)
+        album_id = int(album.id)
+        existing_job_id = int(existing_job.id)
+
+    provider = _TrackingSourceProvider(
+        artist_details={
+            "9001": {"name": "Canonical TIDAL Name", "tidal_id": "9001"}
+        }
+    )
+    app.state.tidal_source_provider = provider
+
+    response = _post_artist_tidal(client, target_id, "9001", headers)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"id": target_id, "tidal_id": "9001"}
+    assert provider.calls == [("9001", 0, False)]
+    assert provider.close_calls == 1
+
+    with app.state.session_factory() as db:
+        linked = db.get(Artist, target_id)
+        assert linked is not None
+        assert linked.tidal_id == "9001"
+        assert linked.name == "Twin Name"
+        assert linked.mbid == "mbid-target"
+        assert bool(linked.monitored) is monitored
+        assert linked.policy == "future"
+        assert linked.release_types == ["single"]
+        assert linked.owner_id == 77
+        assert linked.extra == {
+            "note": "keep",
+            "monitored_at": "2026-01-02T03:04:05+00:00",
+        }
+        duplicate_row = db.get(Artist, duplicate_id)
+        assert duplicate_row is not None
+        assert duplicate_row.tidal_id is None
+        assert duplicate_row.name == "Twin Name"
+        album_row = db.get(Album, album_id)
+        assert album_row is not None
+        assert album_row.artist_id == target_id
+        assert album_row.status == "owned"
+        assert album_row.extra == {"quality": "lossless"}
+        tracks = db.scalars(select(Track)).all()
+        assert len(tracks) == 1
+        jobs = db.scalars(select(Job)).all()
+        assert [(int(job.id), job.kind, job.status) for job in jobs] == [
+            (existing_job_id, "existing", "done")
+        ]
+
+    before_calls = list(provider.calls)
+    again = _post_artist_tidal(client, target_id, "9001", headers)
+    assert again.status_code == 200, again.text
+    assert again.json() == {"id": target_id, "tidal_id": "9001"}
+    assert provider.calls == before_calls
+    assert provider.close_calls == 1
+
+    details = client.get(f"/api/artists/{target_id}/tidal")
+    assert details.status_code == 200, details.text
+    assert details.headers["cache-control"] == "private, max-age=300"
+    assert details.json()["linked"] is True
+    assert provider.calls[-1] == ("9001", 10, True)
+
+
+def test_post_artist_tidal_idempotent_and_conflicts_before_network(
+    client: TestClient, app: Any
+) -> None:
+    headers = _admin_headers(client, app, link_download=False)
+    provider = _TrackingSourceProvider(
+        artist_details={"777": {"name": "Never Used", "tidal_id": "777"}}
+    )
+    app.state.tidal_source_provider = provider
+    same_id = _create_artist(
+        app,
+        name="Same",
+        tidal_id="444",
+        mbid="mbid-same",
+        monitored=True,
+        policy="albums",
+        release_types=["album"],
+        extra={"keep": True},
+    )
+    different_id = _create_artist(app, name="Different", tidal_id="555")
+    unlinked_id = _create_artist(app, name="Unlinked")
+    holder_id = _create_artist(app, name="Holder", tidal_id="666")
+
+    same_response = _post_artist_tidal(client, same_id, "444", headers)
+    assert same_response.status_code == 200, same_response.text
+    assert same_response.json() == {"id": same_id, "tidal_id": "444"}
+
+    different_response = _post_artist_tidal(
+        client, different_id, "777", headers
+    )
+    assert different_response.status_code == 409
+    assert different_response.json() == {
+        "detail": "This library artist is already linked to a different TIDAL artist."
+    }
+
+    holder_response = _post_artist_tidal(client, unlinked_id, "666", headers)
+    assert holder_response.status_code == 409
+    assert holder_response.json() == {
+        "detail": "This TIDAL artist is already linked to another library artist."
+    }
+    assert provider.calls == []
+    assert provider.close_calls == 0
+    with app.state.session_factory() as db:
+        same_row = db.get(Artist, same_id)
+        assert same_row is not None
+        assert same_row.tidal_id == "444"
+        assert same_row.name == "Same"
+        assert same_row.mbid == "mbid-same"
+        assert same_row.monitored is True
+        assert same_row.policy == "albums"
+        assert same_row.release_types == ["album"]
+        assert same_row.extra == {"keep": True}
+        different_row = db.get(Artist, different_id)
+        assert different_row is not None
+        assert different_row.tidal_id == "555"
+        unlinked_row = db.get(Artist, unlinked_id)
+        assert unlinked_row is not None
+        assert unlinked_row.tidal_id is None
+        holder_row = db.get(Artist, holder_id)
+        assert holder_row is not None
+        assert holder_row.tidal_id == "666"
+        assert db.scalars(select(Job)).all() == []
+
+
+def test_post_artist_tidal_validation_auth_and_errors(
+    client: TestClient, app: Any, fake_provider: Any
+) -> None:
+    unauth = TestClient(app)
+    unauth_csrf = get_csrf(unauth)
+    artist_id = _create_artist(app, name="Validate")
+
+    unauth_response = _post_artist_tidal(
+        unauth, artist_id, "123", mutation_headers(unauth_csrf)
+    )
+    assert unauth_response.status_code == 401
+
+    headers = _admin_headers(client, app, link_download=False)
+    csrf = headers["X-CSRF-Token"]
+    no_csrf = client.post(
+        f"/api/artists/{artist_id}/tidal",
+        json={"tidal_id": "123"},
+    )
+    assert no_csrf.status_code == 403
+    assert no_csrf.json() == {"detail": "Invalid CSRF token"}
+    bad_origin = client.post(
+        f"/api/artists/{artist_id}/tidal",
+        json={"tidal_id": "123"},
+        headers={"X-CSRF-Token": csrf, "Origin": "http://evil.example"},
+    )
+    assert bad_origin.status_code == 403
+    assert bad_origin.json() == {"detail": "Origin mismatch"}
+
+    provider = _TrackingSourceProvider(artists=[], artist_details={})
+    app.state.tidal_source_provider = provider
+    invalid_bodies: list[dict[str, Any]] = [
+        {},
+        {"tidal_id": ""},
+        {"tidal_id": "0"},
+        {"tidal_id": "007"},
+        {"tidal_id": "-1"},
+        {"tidal_id": "12a"},
+        {"tidal_id": " 123 "},
+        {"tidal_id": "123", "extra": True},
+        {"tidal_id": "1" * 33},
+    ]
+    for body in invalid_bodies:
+        invalid = client.post(
+            f"/api/artists/{artist_id}/tidal", json=body, headers=headers
+        )
+        assert invalid.status_code == 422, (body, invalid.text)
+    missing_link = _post_artist_tidal(client, artist_id, "123", headers)
+    assert missing_link.status_code == 400, missing_link.text
+    assert provider.calls == []
+
+    missing_local = _post_artist_tidal(client, 999999, "123", headers)
+    assert missing_local.status_code == 404
+    assert missing_local.json() == {"detail": "Artist not found"}
+
+    member_client, member_csrf, _member_id = _member_login(app, fake_provider)
+    member = _post_artist_tidal(
+        member_client, artist_id, "123", mutation_headers(member_csrf)
+    )
+    assert member.status_code == 403
+    assert member.json() == {"detail": "Admin required"}
+    with app.state.session_factory() as db:
+        row = db.get(Artist, artist_id)
+        assert row is not None
+        assert row.tidal_id is None
+
+
+def test_post_artist_tidal_requires_shared_download_account(
+    client: TestClient, app: Any
+) -> None:
+    headers = _admin_headers(client, app, link_download=False)
+    provider = _TrackingSourceProvider(
+        artist_details={"123": {"name": "Linked", "tidal_id": "123"}}
+    )
+    app.state.tidal_source_provider = provider
+    artist_id = _create_artist(app, name="No Link")
+
+    response = _post_artist_tidal(client, artist_id, "123", headers)
+    assert response.status_code == 400, response.text
+    assert response.json() == {
+        "detail": "TIDAL download account is not linked"
+    }
+    assert provider.calls == []
+    assert provider.close_calls == 0
+    with app.state.session_factory() as db:
+        row = db.get(Artist, artist_id)
+        assert row is not None
+        assert row.tidal_id is None
+
+
+def test_post_artist_tidal_unknown_tidal_artist_is_404(
+    client: TestClient, app: Any
+) -> None:
+    headers = _admin_headers(client, app)
+    provider = _TrackingSourceProvider(artists=[], artist_details={})
+    app.state.tidal_source_provider = provider
+    artist_id = _create_artist(app, name="Missing TIDAL")
+
+    response = _post_artist_tidal(client, artist_id, "12345", headers)
+    assert response.status_code == 404, response.text
+    assert response.json() == {"detail": "TIDAL artist not found"}
+    assert provider.calls == [("12345", 0, False)]
+    assert provider.close_calls == 1
+    with app.state.session_factory() as db:
+        row = db.get(Artist, artist_id)
+        assert row is not None
+        assert row.tidal_id is None
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        "not-a-mapping",
+        {},
+        {"name": None},
+        {"name": ""},
+        {"name": "   "},
+        {"name": 123},
+        {"name": "Name", "tidal_id": None},
+        {"name": "Name", "tidal_id": "999"},
+        {"name": "Name", "tidal_id": 123},
+    ],
+)
+def test_post_artist_tidal_malformed_details_return_502(
+    client: TestClient, app: Any, details: Any
+) -> None:
+    headers = _admin_headers(client, app)
+    provider = _FixedDetailsProvider(details)
+    app.state.tidal_source_provider = provider
+    artist_id = _create_artist(app, name="Malformed")
+
+    response = _post_artist_tidal(client, artist_id, "123", headers)
+    assert response.status_code == 502, response.text
+    assert response.json() == {"detail": "TIDAL is unavailable"}
+    assert provider.calls == [("123", 0, False)]
+    assert provider.close_calls == 1
+    with app.state.session_factory() as db:
+        row = db.get(Artist, artist_id)
+        assert row is not None
+        assert row.tidal_id is None
+
+
+def test_post_artist_tidal_provider_busy_and_error_mapping(
+    client: TestClient, app: Any
+) -> None:
+    headers = _admin_headers(client, app)
+    artist_id = _create_artist(app, name="Busy")
+
+    class BlockedProvider(_TrackingSourceProvider):
+        def artist_details(
+            self,
+            artist_tidal_id: str,
+            *,
+            top_tracks_limit: int = 5,
+            include_bio: bool = False,
+        ) -> dict[str, Any] | None:
+            self.calls.append((artist_tidal_id, top_tracks_limit, include_bio))
+            raise ProviderBlocked("tidal", utcnow() + timedelta(minutes=5))
+
+    blocked_provider = BlockedProvider(artists=[], artist_details={})
+    app.state.tidal_source_provider = blocked_provider
+    blocked = _post_artist_tidal(client, artist_id, "123", headers)
+    assert blocked.status_code == 503, blocked.text
+    assert "paused until" in blocked.json()["detail"]
+    assert int(blocked.headers["Retry-After"]) >= 0
+    assert blocked_provider.calls == [("123", 0, False)]
+    assert blocked_provider.close_calls == 1
+
+    class BrokenProvider(_TrackingSourceProvider):
+        def artist_details(
+            self,
+            artist_tidal_id: str,
+            *,
+            top_tracks_limit: int = 5,
+            include_bio: bool = False,
+        ) -> dict[str, Any] | None:
+            self.calls.append((artist_tidal_id, top_tracks_limit, include_bio))
+            raise TidalProviderError("boom")
+
+    broken_provider = BrokenProvider(artists=[], artist_details={})
+    app.state.tidal_source_provider = broken_provider
+    failed = _post_artist_tidal(client, artist_id, "123", headers)
+    assert failed.status_code == 502, failed.text
+    assert failed.json() == {"detail": "TIDAL is unavailable"}
+    assert broken_provider.calls == [("123", 0, False)]
+    assert broken_provider.close_calls == 1
+    with app.state.session_factory() as db:
+        row = db.get(Artist, artist_id)
+        assert row is not None
+        assert row.tidal_id is None
+
+
+@pytest.mark.parametrize("race", ["target_changed", "other_linked", "target_deleted"])
+def test_post_artist_tidal_rechecks_after_provider_call(
+    client: TestClient, app: Any, race: str
+) -> None:
+    headers = _admin_headers(client, app)
+    target_id = _create_artist(app, name="Racy Target")
+    other_id = _create_artist(app, name="Racy Other")
+
+    class RaceProvider(_TrackingSourceProvider):
+        def artist_details(
+            self,
+            artist_tidal_id: str,
+            *,
+            top_tracks_limit: int = 5,
+            include_bio: bool = False,
+        ) -> dict[str, Any] | None:
+            self.calls.append((artist_tidal_id, top_tracks_limit, include_bio))
+            with app.state.session_factory() as race_db:
+                if race == "target_changed":
+                    row = race_db.get(Artist, target_id)
+                    assert row is not None
+                    row.tidal_id = "777"
+                elif race == "other_linked":
+                    row = race_db.get(Artist, other_id)
+                    assert row is not None
+                    row.tidal_id = artist_tidal_id
+                else:
+                    row = race_db.get(Artist, target_id)
+                    assert row is not None
+                    race_db.delete(row)
+                race_db.commit()
+            return {"name": "Racy TIDAL Name", "tidal_id": artist_tidal_id}
+
+    provider = RaceProvider(artists=[], artist_details={})
+    app.state.tidal_source_provider = provider
+    response = _post_artist_tidal(client, target_id, "888", headers)
+    assert provider.calls == [("888", 0, False)]
+    assert provider.close_calls == 1
+    if race == "target_changed":
+        assert response.status_code == 409, response.text
+        assert response.json() == {
+            "detail": "This library artist is already linked to a different TIDAL artist."
+        }
+    elif race == "other_linked":
+        assert response.status_code == 409, response.text
+        assert response.json() == {
+            "detail": "This TIDAL artist is already linked to another library artist."
+        }
+    else:
+        assert response.status_code == 404, response.text
+        assert response.json() == {"detail": "Artist not found"}
+
+    with app.state.session_factory() as db:
+        target_row = db.get(Artist, target_id)
+        other_row = db.get(Artist, other_id)
+        assert other_row is not None
+        if race == "target_changed":
+            assert target_row is not None
+            assert target_row.tidal_id == "777"
+            assert other_row.tidal_id is None
+        elif race == "other_linked":
+            assert target_row is not None
+            assert target_row.tidal_id is None
+            assert other_row.tidal_id == "888"
+        else:
+            assert target_row is None
+            assert other_row.tidal_id is None
+
+
+def test_post_artist_tidal_unique_race_maps_to_409(
+    client: TestClient, app: Any
+) -> None:
+    headers = _admin_headers(client, app)
+    artist_id = _create_artist(
+        app,
+        name="Race Target",
+        mbid="mbid-race",
+        monitored=True,
+        policy="albums",
+        release_types=["album"],
+        extra={"keep": True},
+    )
+    provider = _TrackingSourceProvider(
+        artist_details={"888": {"name": "Race TIDAL", "tidal_id": "888"}}
+    )
+    app.state.tidal_source_provider = provider
+    fired = False
+
+    def inject_holder(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: Any,
+    ) -> None:
+        nonlocal fired
+        if fired:
+            return
+        if "UPDATE artists" in statement and "tidal_id" in statement:
+            fired = True
+            with app.state.session_factory() as other_db:
+                other_db.add(
+                    Artist(name="Race Holder", tidal_id="888", extra={})
+                )
+                other_db.commit()
+
+    event.listen(app.state.engine, "before_cursor_execute", inject_holder)
+    try:
+        response = _post_artist_tidal(client, artist_id, "888", headers)
+    finally:
+        event.remove(app.state.engine, "before_cursor_execute", inject_holder)
+
+    assert fired is True
+    assert response.status_code == 409, response.text
+    assert response.json() == {
+        "detail": "This TIDAL artist is already linked to another library artist."
+    }
+    with app.state.session_factory() as db:
+        target = db.get(Artist, artist_id)
+        assert target is not None
+        assert target.tidal_id is None
+        assert target.name == "Race Target"
+        assert target.mbid == "mbid-race"
+        assert target.monitored is True
+        assert target.policy == "albums"
+        assert target.release_types == ["album"]
+        assert target.extra == {"keep": True}
+        holder = db.scalar(select(Artist).where(Artist.tidal_id == "888"))
+        assert holder is not None
+        assert holder.name == "Race Holder"
+        assert len(db.scalars(select(Artist)).all()) == 2
+        assert db.scalars(select(Job)).all() == []
+
+
+def test_post_artist_tidal_unique_violation_detection_requires_expected_constraint(
+) -> None:
+    def error(sqlstate: str, constraint_name: str | None) -> IntegrityError:
+        return IntegrityError(
+            "statement",
+            {},
+            SimpleNamespace(
+                sqlstate=sqlstate,
+                diag=SimpleNamespace(constraint_name=constraint_name),
+            ),
+        )
+
+    assert artists_api._is_artist_tidal_unique_violation(
+        error("23505", "uq_artists_tidal_id")
+    )
+    assert not artists_api._is_artist_tidal_unique_violation(
+        error("23505", "uq_other")
+    )
+    assert not artists_api._is_artist_tidal_unique_violation(
+        error("23514", "uq_artists_tidal_id")
+    )
+
+
+def test_post_artist_tidal_unrelated_integrity_error_is_not_masked(
+    app: Any,
+) -> None:
+    error_client = TestClient(app, raise_server_exceptions=False)
+    headers = _admin_headers(error_client, app)
+    artist_id = _create_artist(
+        app,
+        name="Check Target",
+        mbid="mbid-check",
+        policy="albums",
+        release_types=["album"],
+        extra={"keep": True},
+    )
+    provider = _TrackingSourceProvider(
+        artist_details={"999": {"name": "Check TIDAL", "tidal_id": "999"}}
+    )
+    app.state.tidal_source_provider = provider
+
+    def corrupt_policy(session: Any, _flush_context: Any, _instances: Any) -> None:
+        for obj in session.dirty:
+            if isinstance(obj, Artist) and obj.tidal_id == "999":
+                obj.policy = "invalid"
+
+    event.listen(Session, "before_flush", corrupt_policy)
+    try:
+        response = _post_artist_tidal(error_client, artist_id, "999", headers)
+    finally:
+        event.remove(Session, "before_flush", corrupt_policy)
+
+    assert response.status_code == 500
+    with app.state.session_factory() as db:
+        row = db.get(Artist, artist_id)
+        assert row is not None
+        assert row.tidal_id is None
+        assert row.name == "Check Target"
+        assert row.mbid == "mbid-check"
+        assert row.policy == "albums"
+        assert row.release_types == ["album"]
+        assert row.extra == {"keep": True}
+        assert db.scalars(select(Job)).all() == []
+
+
+def test_post_artist_tidal_lock_timeout_returns_503(
+    client: TestClient, app: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = _admin_headers(client, app)
+    artist_id = _create_artist(app, name="Locked")
+    provider = _TrackingSourceProvider(
+        artist_details={"4321": {"name": "Locked", "tidal_id": "4321"}}
+    )
+    app.state.tidal_source_provider = provider
+    monkeypatch.setattr(artists_api, "TIDAL_LINK_LOCK_TIMEOUT_SECONDS", 0.1)
+    key = monitor.artist_lock_key(artist_id)
+    with app.state.engine.connect() as holder:
+        holder.execute(text("SELECT pg_advisory_lock(:key)"), {"key": key})
+        try:
+            started = time.monotonic()
+            response = _post_artist_tidal(client, artist_id, "4321", headers)
+            elapsed = time.monotonic() - started
+        finally:
+            holder.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": key})
+            holder.commit()
+
+    assert response.status_code == 503, response.text
+    assert response.json() == {"detail": "TIDAL is busy, try again shortly"}
+    assert response.headers["Retry-After"] == "5"
+    assert elapsed < 2.0
+    assert provider.calls == [("4321", 0, False)]
+    assert provider.close_calls == 1
+    with app.state.session_factory() as db:
+        row = db.get(Artist, artist_id)
+        assert row is not None
+        assert row.tidal_id is None

@@ -11,14 +11,21 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field
-from sqlalchemy import and_, distinct, func, or_, select
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import and_, distinct, func, or_, select, text
 from sqlalchemy.dialects.postgresql import distinct_on
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from musicbuddy.api import access, import_review, tidal
 from musicbuddy.api.auth import verify_mutation
-from musicbuddy.api.library import AlbumOut, _contains, _search_term, album_out
+from musicbuddy.api.library import (
+    MAX_TIDAL_ID_LENGTH,
+    AlbumOut,
+    _contains,
+    _search_term,
+    album_out,
+)
 from musicbuddy.api.monitor import _release_cover
 from musicbuddy.core import approvals, settings_store
 from musicbuddy.core.artwork import album_cover_url
@@ -47,8 +54,16 @@ TIDAL_CACHE_TTL_SECONDS = 60 * 60
 TIDAL_CACHE_MAX_ENTRIES = 256
 TIDAL_TOP_TRACKS_LIMIT = 10
 TIDAL_CACHE_CONTROL = "private, max-age=300"
+TIDAL_UNLINKED_CACHE_CONTROL = "no-store"
 TIDAL_KEY_LOCK_TIMEOUT_SECONDS = 10.0
 TIDAL_BUSY_RETRY_AFTER_SECONDS = 5
+TIDAL_LINK_LOCK_TIMEOUT_SECONDS = 5.0
+ARTIST_TIDAL_DIFFERENT_DETAIL = (
+    "This library artist is already linked to a different TIDAL artist."
+)
+ARTIST_TIDAL_HOLDER_DETAIL = (
+    "This TIDAL artist is already linked to another library artist."
+)
 
 
 class _KeyLockTimeout(RuntimeError):
@@ -103,6 +118,21 @@ class ArtistTidalOut(BaseModel):
     bio: str | None
     top_tracks: list[ArtistTidalTrackOut]
     tidal_url: str | None
+
+
+class ArtistTidalLinkIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tidal_id: str = Field(
+        min_length=1,
+        max_length=MAX_TIDAL_ID_LENGTH,
+        pattern=r"^[1-9][0-9]*$",
+    )
+
+
+class ArtistTidalLinkOut(BaseModel):
+    id: int
+    tidal_id: str
 
 
 class ArtistResyncDownloadOut(BaseModel):
@@ -626,6 +656,98 @@ def _tidal_artist_out(details: Mapping[str, Any] | None) -> ArtistTidalOut:
     )
 
 
+def _tidal_busy_http() -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail="TIDAL is busy, try again shortly",
+        headers={"Retry-After": str(TIDAL_BUSY_RETRY_AFTER_SECONDS)},
+    )
+
+
+def _is_lock_timeout_error(exc: DBAPIError) -> bool:
+    original = getattr(exc, "orig", None)
+    return any(
+        getattr(original, attribute, None) in ("55P03", "57014")
+        for attribute in ("sqlstate", "pgcode")
+    )
+
+
+def _is_artist_tidal_unique_violation(exc: IntegrityError) -> bool:
+    original = getattr(exc, "orig", None)
+    sqlstate = getattr(original, "sqlstate", None)
+    if sqlstate is None:
+        sqlstate = getattr(original, "pgcode", None)
+    if sqlstate != "23505":
+        return False
+    diag = getattr(original, "diag", None)
+    return getattr(diag, "constraint_name", None) == "uq_artists_tidal_id"
+
+
+def _check_artist_tidal_link(
+    db: Session,
+    artist: Artist | None,
+    artist_id: int,
+    tidal_id: str,
+) -> bool:
+    if artist is None:
+        raise HTTPException(status_code=404, detail="Artist not found")
+    current_tidal_id = _string(artist.tidal_id)
+    if current_tidal_id == tidal_id:
+        return True
+    if current_tidal_id is not None:
+        raise HTTPException(
+            status_code=409, detail=ARTIST_TIDAL_DIFFERENT_DETAIL
+        )
+    holder = db.scalar(
+        select(Artist.id)
+        .where(Artist.tidal_id == tidal_id, Artist.id != artist_id)
+        .limit(1)
+    )
+    if holder is not None:
+        raise HTTPException(status_code=409, detail=ARTIST_TIDAL_HOLDER_DETAIL)
+    return False
+
+
+def _fetch_tidal_artist_name(
+    request: Request,
+    db: Session,
+    settings: Settings,
+    tidal_id: str,
+) -> str:
+    provider = tidal._source_provider(
+        request,
+        db,
+        settings,
+        max_wait=tidal.WEB_SOURCE_MAX_WAIT_SECONDS,
+    )
+    # source_for() may query links through this session; release it before the
+    # actual provider fetch.
+    db.commit()
+    try:
+        details = tidal._provider_operation(
+            lambda: provider.artist_details(
+                tidal_id, top_tracks_limit=0, include_bio=False
+            )
+        )
+    finally:
+        close = getattr(provider, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+    if details is None:
+        raise HTTPException(status_code=404, detail="TIDAL artist not found")
+    if not isinstance(details, Mapping):
+        raise HTTPException(status_code=502, detail="TIDAL is unavailable")
+    raw_name = details.get("name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise HTTPException(status_code=502, detail="TIDAL is unavailable")
+    if "tidal_id" in details and details.get("tidal_id") != tidal_id:
+        raise HTTPException(status_code=502, detail="TIDAL is unavailable")
+    return raw_name.strip()
+
+
 @router.get("/api/artists/{artist_id}/tidal", response_model=ArtistTidalOut)
 def get_artist_tidal(
     artist_id: int,
@@ -637,10 +759,10 @@ def get_artist_tidal(
     artist = db.get(Artist, artist_id)
     if artist is None:
         raise HTTPException(status_code=404, detail="Artist not found")
-    response.headers["Cache-Control"] = TIDAL_CACHE_CONTROL
 
     key = _string(artist.tidal_id)
     if key is None:
+        response.headers["Cache-Control"] = TIDAL_UNLINKED_CACHE_CONTROL
         return ArtistTidalOut(
             linked=False,
             image=None,
@@ -648,6 +770,7 @@ def get_artist_tidal(
             top_tracks=[],
             tidal_url=None,
         )
+    response.headers["Cache-Control"] = TIDAL_CACHE_CONTROL
 
     link = db.scalar(select(Link.id).where(Link.key == DOWNLOAD_LINK_KEY))
     if link is None:
@@ -690,11 +813,71 @@ def get_artist_tidal(
             cache.set(key, result)
             return result
     except _KeyLockTimeout:
+        raise _tidal_busy_http() from None
+
+
+@router.post(
+    "/api/artists/{artist_id}/tidal",
+    response_model=ArtistTidalLinkOut,
+    dependencies=[Depends(verify_mutation)],
+)
+def post_artist_tidal(
+    artist_id: int,
+    payload: ArtistTidalLinkIn,
+    request: Request,
+    db: Session = Depends(access.database),
+    _current: User = Depends(access.admin),
+) -> ArtistTidalLinkOut:
+    tidal_id = payload.tidal_id
+    if _check_artist_tidal_link(
+        db, db.get(Artist, artist_id), artist_id, tidal_id
+    ):
+        return ArtistTidalLinkOut(id=artist_id, tidal_id=tidal_id)
+    link = db.scalar(select(Link.id).where(Link.key == DOWNLOAD_LINK_KEY))
+    if link is None:
         raise HTTPException(
-            status_code=503,
-            detail="TIDAL is busy, try again shortly",
-            headers={"Retry-After": str(TIDAL_BUSY_RETRY_AFTER_SECONDS)},
-        ) from None
+            status_code=400, detail="TIDAL download account is not linked"
+        )
+    # Do not hold the pooled DB connection while TIDAL is being called.
+    db.commit()
+
+    settings: Settings = request.app.state.settings
+    canonical_name = _fetch_tidal_artist_name(request, db, settings, tidal_id)
+
+    timeout_ms = max(1, int(TIDAL_LINK_LOCK_TIMEOUT_SECONDS * 1000))
+    try:
+        db.execute(
+            text("SELECT set_config('lock_timeout', :timeout, true)"),
+            {"timeout": f"{timeout_ms}ms"},
+        )
+        monitor.lock_artist(db, artist_id)
+        approvals.lock_artist_identity(db, canonical_name, tidal_id)
+        fresh = db.execute(
+            select(Artist)
+            .where(Artist.id == artist_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if _check_artist_tidal_link(db, fresh, artist_id, tidal_id):
+            return ArtistTidalLinkOut(id=artist_id, tidal_id=tidal_id)
+        assert fresh is not None
+        fresh.tidal_id = tidal_id
+        try:
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            if _is_artist_tidal_unique_violation(exc):
+                raise HTTPException(
+                    status_code=409, detail=ARTIST_TIDAL_HOLDER_DETAIL
+                ) from None
+            raise
+    except DBAPIError as exc:
+        if not _is_lock_timeout_error(exc):
+            raise
+        db.rollback()
+        raise _tidal_busy_http() from None
+    return ArtistTidalLinkOut(id=artist_id, tidal_id=tidal_id)
+
 
 def _resync_preview(
     request: Request,

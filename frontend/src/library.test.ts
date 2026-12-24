@@ -494,7 +494,7 @@ describe("simulated library", () => {
     ).rejects.toMatchObject({
       status: 409,
       message: expect.stringContaining(
-        "2 library artists are called Floating Points"
+        "Several library artists are named Floating Points. An admin can use Match on TIDAL on the correct row in Library > Artists."
       ),
     })
     expect(await named(api, "Floating Points")).toHaveLength(2)

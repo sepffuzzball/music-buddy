@@ -102,6 +102,10 @@ def _apply_artist_ids(
     mbid: str | None,
     tidal_id: str | None,
 ) -> None:
+    if tidal_id and not artist.tidal_id:
+        # Lock and re-read just the identity so a manual link committed after
+        # lookup is not overwritten by _fill_artist_ids.
+        db.refresh(artist, attribute_names=["tidal_id"], with_for_update=True)
     _fill_artist_ids(artist, mbid, tidal_id)
     if artist.owner_id is None:
         artist.owner_id = int(user.id)

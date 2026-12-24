@@ -181,8 +181,10 @@ fetched only for albums with no local artwork at all.
   button or loaded count; if the request fails, `Couldn't load artists` offers
   `Retry`. Row pictures lazy-load as they scroll into view over fixed-size
   initials. Each row shows the artist's cover (or initials), owned album count,
-  and `Monitor` or `Monitored` (or a badge); opening an artist opens the artist
-  page, and the monitor dialog lets you change the policy and release types.
+  `Monitor` or `Monitored` (or a badge), and on unlinked artists admins also
+  see `Match on TIDAL` (on a narrow row, just a chain-link icon beside
+  `Monitor`); opening an artist opens the artist page, and the monitor dialog
+  lets you change the policy and release types.
   The note below says "Monitoring an artist adds their missing releases to
   `Wanted`." Empty state: `No artists yet` ("Artists are grouped from your
   library after the first import, or added from TIDAL."). A filter with no
@@ -221,16 +223,40 @@ TIDAL is available, `Open in TIDAL`.
 
 An artist without a TIDAL link says "`<name>` isn't matched to a TIDAL artist
 yet, so there's no photo, popular tracks or discography here." and offers
-`Find on TIDAL`, which opens `Search TIDAL` with the name filled in. Without
-the shared TIDAL download account, the TIDAL sections are hidden; admins see a
-hint to link it in `Settings`, while members see no hint. If TIDAL fails or is
-rate limited, `Couldn't load TIDAL details` or `Couldn't load the discography`
+`Find on TIDAL`, which opens `Search TIDAL` with the name filled in. Admins
+see `Match on TIDAL` instead of `Find on TIDAL` on the artist page and on
+unlinked artists in `Library` > `Artists`, whether the artist is monitored or
+not. Without the shared TIDAL download account, the TIDAL sections are hidden;
+admins see a hint to link it in `Settings`, while members see no hint. If
+TIDAL fails or is rate limited, `Couldn't load TIDAL details` or `Couldn't load the discography`
 appears with `Try again` while the library sections still show. An unknown
 artist shows `Artist not found` ("This artist isn't in the library") with
 `Browse artists`.
 
 Admins also get a `More actions for <name>` overflow menu in the header with
-`Re-sync from TIDAL...`.
+`Re-sync from TIDAL...`; it is available once the artist is linked and is not
+needed to match the artist.
+
+### Match on TIDAL (admin)
+
+Use `Match on TIDAL` to link an unlinked library artist to the right TIDAL
+artist without changing the local artist. It opens an editable search
+prefilled with the artist's name. Select a TIDAL artist, review its TIDAL ID
+and album preview, then choose `Link artist`. The TIDAL name may differ from
+the library name. If several library artists share the name, you choose the
+one local row to link.
+
+Matching keeps the existing local identity, files, albums, monitoring
+settings, owner and listening history. It doesn't activate the artist, create a
+new artist, use member quota or start immediate jobs; regular scheduling for
+monitored artists continues. It needs the linked shared download account.
+Linking succeeds only when neither the local artist nor the TIDAL artist is
+already linked elsewhere; MusicBuddy doesn't replace or merge links and returns
+a conflict instead. The dialog also reports a missing local or TIDAL artist, an
+invalid TIDAL ID, or that no shared download account is linked. `Re-sync from
+TIDAL...` is available once linked and isn't required to match. Members keep
+`Find on TIDAL` and the Add/approval path; only an admin explicitly sets this
+shared TIDAL link.
 
 ### Re-sync from TIDAL (admin)
 
@@ -376,11 +402,13 @@ badge). `Monitor` opens the Add dialog `Add <name>`, where you choose the policy
 and release types up front (the same choices as the monitor dialog), then
 choose `Add artist`. The name used to link the TIDAL artist to your library is
 looked up from TIDAL itself, not taken from the browser. If several library
-artists without a TIDAL ID share the name, the dialog shows a conflict asking
-you to monitor the right one from the library instead. Adding an artist whose
-name matches exactly one library artist with no TIDAL ID links to that artist
-instead of creating a duplicate. On an album choose `Download`; status badges
-show `Queued`, `Downloading` or `In library`.
+artists without a TIDAL ID share the name, the dialog shows a conflict; have
+an admin select the intended local row and use `Match on TIDAL`. Adding an
+artist whose name matches exactly one library artist with no TIDAL ID links to
+that artist instead of creating a duplicate. On an album choose `Download`;
+status badges show `Queued`, `Downloading` or `In library`. Admins can also
+link an existing unlinked library artist directly with `Match on TIDAL` (see
+[Artist page](#artist-page)).
 
 Press Ctrl/Cmd+K to open global search. Its `Artists` group searches library
 artists on the server (including artists past the first loaded page); choosing
@@ -1133,11 +1161,12 @@ If adding or grabbing an artist returns 409, the same name exists on several
 library rows. `Can't grab <name> yet` ("This artist matches two different
 library entries. An admin needs to fix them before it can be added.") means
 one row has the MusicBrainz ID and another has the TIDAL ID. The Add dialog's
-`Couldn't add <name>` alert ("`N` library artists are called `<name>`. Monitor
-the right one from the Library's Artists tab instead.") means several library
-artists without a TIDAL ID share the name; monitor the right one from `Library`
-> `Artists`. There is no merge screen yet; an admin needs to fix the duplicate
-library artist rows.
+`Couldn't add <name>` alert means several library artists without a TIDAL ID
+share the name; have an admin select the intended local row in `Library` >
+`Artists` and explicitly use `Match on TIDAL`. Explicit matching returns 409
+rather than replacing or merging if either artist is already linked elsewhere;
+linking an unlinked row leaves other duplicate rows in place. There is no
+merge screen yet; an admin needs to fix the duplicate library artist rows.
 
 ### Downloads are disabled after linking
 

@@ -7,6 +7,7 @@ import {
   ExternalLink,
   EyeOff,
   FileSearch,
+  Link2,
   ListFilter,
   ListTodo,
   MicVocal,
@@ -16,6 +17,7 @@ import {
 
 import { useCurrentUser } from "@/api"
 import { AlbumArt } from "@/components/album-art"
+import { MatchTidalDialog, type MatchTarget } from "@/components/artist-match"
 import { useAppUI } from "@/components/app-ui"
 import { EmptyState } from "@/components/empty-state"
 import {
@@ -54,6 +56,11 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip"
 import { MetadataReview } from "@/components/metadata-review"
 import { MonitorControl } from "@/components/monitor-dialog"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
@@ -203,13 +210,23 @@ function ArtistAvatar({
   )
 }
 
-function ArtistRow({ artist }: { artist: LibraryArtistSummary }) {
+function ArtistRow({
+  artist,
+  onMatch,
+}: {
+  artist: LibraryArtistSummary
+  /** Admins, for artists with no TIDAL link yet. */
+  onMatch?: () => void
+}) {
   const policy = artist.monitored ? policyLabel(artist.policy) : null
   return (
     // content-visibility skips layout and paint for rows far off screen, so
     // thousands stay cheap; the intrinsic size (48px content + 24px padding,
     // one 72px row) keeps the scrollbar true; "auto" remembers real sizes.
-    <li className="flex items-center gap-3 rounded-xl bg-card p-3 ring-1 ring-foreground/10 transition-colors [contain-intrinsic-size:auto_48px] [content-visibility:auto] has-[a:hover]:bg-muted/40">
+    <li
+      data-artist-row={artist.id}
+      className="@container/row flex items-center gap-3 rounded-xl bg-card p-3 ring-1 ring-foreground/10 transition-colors [contain-intrinsic-size:auto_48px] [content-visibility:auto] has-[a:hover]:bg-muted/40"
+    >
       <Link
         to="/library/artists/$artistId"
         params={{ artistId: String(artist.id) }}
@@ -230,6 +247,26 @@ function ArtistRow({ artist }: { artist: LibraryArtistSummary }) {
           </span>
         </span>
       </Link>
+      {onMatch && (
+        // Icon-only until the row has room for the words.
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              size="sm"
+              variant="outline"
+              aria-label={`Match ${artist.name} on TIDAL`}
+              className="@max-[28rem]/row:px-1.5"
+              onClick={onMatch}
+            >
+              <Link2 />
+              <span className="hidden @min-[28rem]/row:inline">
+                Match on TIDAL
+              </span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Match on TIDAL</TooltipContent>
+        </Tooltip>
+      )}
       <MonitorControl
         artist={{
           id: artist.id,
@@ -246,6 +283,10 @@ function ArtistRow({ artist }: { artist: LibraryArtistSummary }) {
 /** Library > Artists: every matching artist, in one request. */
 function ArtistsTab({ q }: { q: string }) {
   const artists = useArtists(q)
+  const admin = useCurrentUser().role === "admin"
+  // One dialog for the tab; kept after close so it animates out with content.
+  const [match, setMatch] = React.useState<MatchTarget | null>(null)
+  const [matchOpen, setMatchOpen] = React.useState(false)
 
   if (artists.isPending) return <GridSkeleton />
   if (!artists.data) {
@@ -298,9 +339,34 @@ function ArtistsTab({ q }: { q: string }) {
         aria-label="Artists"
       >
         {items.map((artist) => (
-          <ArtistRow key={artist.id} artist={artist} />
+          <ArtistRow
+            key={artist.id}
+            artist={artist}
+            onMatch={
+              admin && artist.tidal_id === null
+                ? () => {
+                    setMatch({ id: artist.id, name: artist.name })
+                    setMatchOpen(true)
+                  }
+                : undefined
+            }
+          />
         ))}
       </ul>
+      {admin && (
+        <MatchTidalDialog
+          artist={match}
+          open={matchOpen}
+          onOpenChange={setMatchOpen}
+          fallbackFocus={() =>
+            match
+              ? document.querySelector<HTMLElement>(
+                  `[data-artist-row="${match.id}"] a`
+                )
+              : null
+          }
+        />
+      )}
       <p className="text-xs text-muted-foreground">
         Monitoring an artist adds their missing releases to{" "}
         <Link
