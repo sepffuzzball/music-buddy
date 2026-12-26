@@ -12,7 +12,7 @@ RUN npm run build
 
 # Install Python dependencies into a self-contained venv (non-editable) so the
 # runtime stage only needs the venv, the app source and alembic.ini.
-FROM python:3.13-slim-trixie AS backend-build
+FROM python:3.15-slim-trixie AS backend-build
 
 COPY --from=ghcr.io/astral-sh/uv:0.11.28 /uv /bin/uv
 ENV UV_COMPILE_BYTECODE=1 \
@@ -26,7 +26,7 @@ COPY backend/alembic.ini ./
 RUN uv sync --frozen --no-dev --no-editable
 
 # Runtime image.
-FROM python:3.13-slim-trixie AS runtime
+FROM python:3.15-slim-trixie AS runtime
 
 ARG VERSION=dev
 
