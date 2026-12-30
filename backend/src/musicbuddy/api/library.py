@@ -804,6 +804,18 @@ def list_jobs(
         elif job.kind == "download":
             tidal_id = _payload_tidal_id(job.payload)
             title = album_titles.get(tidal_id, "Download") if tidal_id is not None else "Download"
+        elif job.kind == "artist_match":
+            title = "Match artists on TIDAL"
+            if isinstance(job.extra, dict):
+                matched = job.extra.get("matched")
+                checked = job.extra.get("checked")
+                if (
+                    isinstance(matched, int)
+                    and not isinstance(matched, bool)
+                    and isinstance(checked, int)
+                    and not isinstance(checked, bool)
+                ):
+                    title = f"{title} ({matched} matched / {checked} checked)"
         else:
             title = _generic_job_title(job.kind)
         warnings: list[str] = []

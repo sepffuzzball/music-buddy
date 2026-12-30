@@ -41,6 +41,7 @@ _LISTENING_KINDS = frozenset(
     }
 )
 _RELAY_KINDS = frozenset({"relay_listens", "listen_import"})
+_ARTIST_MATCH_KINDS = frozenset({"artist_match"})
 _DISCOVERY_KINDS = frozenset({"discovery_refresh"})
 _METADATA_KINDS = frozenset({"metadata_verify"})
 _QUALITY_KINDS = frozenset({"quality_scan", "duplicate_scan"})
@@ -59,6 +60,8 @@ def handler_for(kind: str) -> Callable[[Session, Job, Settings], None]:
         module_name = "musicbuddy.jobs.listening"
     elif normalized in _RELAY_KINDS:
         module_name = "musicbuddy.jobs.relay"
+    elif normalized in _ARTIST_MATCH_KINDS:
+        module_name = "musicbuddy.jobs.artist_match"
     elif normalized in _DISCOVERY_KINDS:
         module_name = "musicbuddy.jobs.discovery"
     elif normalized in _METADATA_KINDS:

@@ -11,7 +11,7 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter
-from sqlalchemy import bindparam, insert, or_, select, text
+from sqlalchemy import and_, bindparam, insert, or_, select, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
@@ -19,9 +19,10 @@ from musicbuddy.core.config import Settings
 from musicbuddy.core.security import utcnow
 from musicbuddy.core.settings_store import load as load_settings
 from musicbuddy.db.listening import RelayOutbox
-from musicbuddy.db.music import Artist, Job, Release, SchedulerRun
+from musicbuddy.db.music import Artist, Job, Link, Release, SchedulerRun
 from musicbuddy.jobs.dispatch import enqueue
 from musicbuddy.jobs.registry import DOWNLOAD_KINDS, PRIORITY
+from musicbuddy.providers.tidal import DOWNLOAD_LINK_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,10 @@ SCHEDULER_LOCK_KEY = 727277
 JOB_HISTORY_RETAINED = 1000
 JOB_HISTORY_DELETE_LIMIT = 500
 JOB_HISTORY_PRUNE_INTERVAL_SECONDS = 600
+ARTIST_MATCH_BACKFILL = "artist_match_backfill"
+ARTIST_MATCH_CHECK_INTERVAL = timedelta(minutes=1)
+ARTIST_MATCH_FULL_INTERVAL = timedelta(days=7)
+_ARTIST_MATCH_ACTIVE_STATUSES = ("queued", "running", "paused")
 _last_job_history_prune: float | None = None
 _monotonic: Callable[[], float] = monotonic
 _PRUNE_JOB_HISTORY_SQL = text(
@@ -418,6 +423,90 @@ def _enqueue_relay_listens(db: Session, now_utc: datetime) -> None:
         enqueue(db, "relay_listens", None, {}, priority=PRIORITY["backfill"])
 
 
+def _artist_match_blocked(db: Session) -> bool:
+    blocked = db.scalar(
+        select(Job.id)
+        .where(
+            or_(
+                and_(Job.kind == "import", Job.status == "running"),
+                and_(
+                    Job.kind == "artist_match",
+                    Job.status.in_(_ARTIST_MATCH_ACTIVE_STATUSES),
+                ),
+            )
+        )
+        .limit(1)
+    )
+    return blocked is not None
+
+
+def _has_unlinked_artist(db: Session, since: datetime | None) -> bool:
+    statement = select(Artist.id).where(Artist.tidal_id.is_(None))
+    if since is not None:
+        statement = statement.where(Artist.created_at > since)
+    return db.scalar(statement.limit(1)) is not None
+
+
+def _enqueue_artist_match_if_due(db: Session, now_utc: datetime) -> None:
+    link_id = db.scalar(
+        select(Link.id).where(Link.key == DOWNLOAD_LINK_KEY).limit(1)
+    )
+    if link_id is None:
+        return
+    marker = db.get(SchedulerRun, ARTIST_MATCH_BACKFILL)
+    revision = str(link_id)
+    new_account = marker is None or marker.revision != revision
+    if (
+        not new_account
+        and marker is not None
+        and marker.next_run is not None
+        and _as_utc(marker.next_run) > now_utc
+    ):
+        return
+    if _artist_match_blocked(db):
+        return
+    occurrence = (
+        _as_utc(marker.occurrence)
+        if marker is not None and marker.occurrence is not None
+        else None
+    )
+    previous_last_run = (
+        _as_utc(marker.last_run)
+        if marker is not None and marker.last_run is not None
+        else None
+    )
+    full = (
+        new_account
+        or occurrence is None
+        or occurrence <= now_utc - ARTIST_MATCH_FULL_INTERVAL
+    )
+    if full or previous_last_run is None:
+        eligible = _has_unlinked_artist(db, None)
+    else:
+        eligible = _has_unlinked_artist(db, previous_last_run)
+    if eligible:
+        job = enqueue(
+            db,
+            "artist_match",
+            None,
+            {},
+            priority=PRIORITY["backfill"],
+        )
+        if not full and previous_last_run is not None:
+            extra = dict(job.extra) if isinstance(job.extra, dict) else {}
+            extra["since"] = previous_last_run.isoformat()
+            job.extra = extra
+    if marker is None:
+        marker = SchedulerRun(name=ARTIST_MATCH_BACKFILL)
+        db.add(marker)
+    marker.revision = revision
+    if eligible:
+        marker.last_run = now_utc
+    if full:
+        marker.occurrence = now_utc
+    marker.next_run = now_utc + ARTIST_MATCH_CHECK_INTERVAL
+
+
 def prune_job_history(db: Session) -> int:
     """Delete old done/cancelled jobs beyond the retention cap, in its own transaction."""
     try:
@@ -523,6 +612,7 @@ def tick(db: Session, settings: Settings, now: datetime) -> list[str]:
         )
     _enqueue_availability_checks(db, now_utc)
     _enqueue_relay_listens(db, now_utc)
+    _enqueue_artist_match_if_due(db, now_utc)
     db.commit()
     _prune_job_history_if_due(db)
     return fired

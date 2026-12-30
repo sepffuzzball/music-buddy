@@ -47,6 +47,17 @@ def lock_artist_identity(db: Session, name: str, tidal_id: str) -> None:
     )
 
 
+def is_artist_tidal_unique_violation(exc: IntegrityError) -> bool:
+    original = getattr(exc, "orig", None)
+    sqlstate = getattr(original, "sqlstate", None)
+    if sqlstate is None:
+        sqlstate = getattr(original, "pgcode", None)
+    if sqlstate != "23505":
+        return False
+    diag = getattr(original, "diag", None)
+    return getattr(diag, "constraint_name", None) == "uq_artists_tidal_id"
+
+
 def _payload_artist_id(payload: object) -> int | None:
     if not isinstance(payload, dict):
         return None
@@ -316,6 +327,7 @@ __all__ = [
     "ArtistConflict",
     "NotPendingApproval",
     "approve",
+    "is_artist_tidal_unique_violation",
     "lock_artist_identity",
     "reject",
     "request_activation",

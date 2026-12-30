@@ -7,7 +7,12 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from musicbuddy.listening.rules import normalize_text
+from musicbuddy.providers.tidal.matching import (
+    ArtistNameMatch,
+    artist_name_key,
+    artist_search_query,
+    match_artist_rows,
+)
 
 _DEFAULT_ARTISTS: list[dict[str, str]] = [
     {"id": "1001", "name": "The Echoes"},
@@ -159,6 +164,25 @@ class FakeSourceProvider:
         ]
         return {"artists": artists, "albums": albums}
 
+    def _matching_artist_rows(self, name: str) -> list[dict[str, Any]]:
+        key = artist_name_key(name)
+        if not key:
+            return []
+        return [
+            artist
+            for artist in self._artists
+            if isinstance(artist, Mapping)
+            and isinstance(artist.get("name"), str)
+            and artist_name_key(artist["name"]) == key
+        ]
+
+    def match_artist_name(
+        self, name: str, mbid: str | None = None
+    ) -> ArtistNameMatch:
+        if not artist_search_query(name):
+            return ArtistNameMatch(None, "no_match")
+        return match_artist_rows(self._matching_artist_rows(name), name, mbid)
+
     def resolve_artist(self, name: str, mbid: str | None = None) -> str | None:
         wanted_mbid = (mbid or "").strip().lower()
         if wanted_mbid:
@@ -166,17 +190,15 @@ class FakeSourceProvider:
                 raw_mbid = artist.get("mbid") or artist.get("artist_mbid") or ""
                 if str(raw_mbid).strip().lower() == wanted_mbid:
                     return str(artist["id"])
-        wanted_name = normalize_text(name)
-        if not wanted_name:
+        if not artist_search_query(name):
             return None
-        matched = [
-            artist
-            for artist in self._artists
-            if normalize_text(str(artist.get("name") or "")) == wanted_name
-        ]
-        if not matched:
-            return None
-        return str(matched[0]["id"])
+        match = match_artist_rows(
+            self._matching_artist_rows(name),
+            name,
+            mbid,
+            strict_ids=False,
+        )
+        return match.tidal_id if match.reason == "matched" else None
 
     def similar_artists(
         self, artist_tidal_id: str, limit: int = 50

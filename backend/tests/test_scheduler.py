@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -17,11 +18,18 @@ from musicbuddy.core.config import Settings
 from musicbuddy.core.security import utcnow
 from musicbuddy.db.listening import Listen, RelayOutbox
 from musicbuddy.db.models import User
-from musicbuddy.db.music import Artist, Job, Notification, Release, SchedulerRun
+from musicbuddy.db.music import (
+    Artist,
+    Job,
+    Link,
+    Notification,
+    Release,
+    SchedulerRun,
+)
 from musicbuddy.db.session import create_engine_from_url, make_session_factory
-from musicbuddy.jobs import control, monitor, scheduler, worker
+from musicbuddy.jobs import control, monitor, registry, scheduler, worker
 from musicbuddy.jobs.registry import PRIORITY
-from musicbuddy.providers.tidal import TidalNotLinkedError
+from musicbuddy.providers.tidal import DOWNLOAD_LINK_KEY, TidalNotLinkedError
 
 
 def _wait_try_become_leader(conn: Any, timeout: float = 5.0) -> bool:
@@ -754,3 +762,240 @@ def test_worker_sleep_slices_are_short_and_check_shutdown(
     worker._interruptible_sleep(5.0, threading.Event())
     assert sleeps == [0.5]
     assert control.shutdown_requested() is True
+
+
+NOW = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def match_settings(db: Session, settings_factory: Any) -> Settings:
+    settings: Settings = settings_factory()
+    settings_store.update(db, {"schedules": {}})
+    return settings
+
+
+def _add_link(db: Session, *, secret: str = "secret") -> Link:
+    link = Link(key=DOWNLOAD_LINK_KEY, user_id=None, secret=secret, extra={})
+    db.add(link)
+    db.flush()
+    return link
+
+
+def _add_artist(
+    db: Session,
+    name: str = "Existing Artist",
+    *,
+    created_at: datetime = NOW - timedelta(days=1),
+    tidal_id: str | None = None,
+    monitored: bool = True,
+) -> Artist:
+    artist = Artist(
+        name=name, tidal_id=tidal_id, monitored=monitored, extra={}, created_at=created_at
+    )
+    db.add(artist)
+    db.flush()
+    return artist
+
+
+def _artist_match_jobs(db: Session) -> list[Job]:
+    statement = select(Job).where(Job.kind == "artist_match").order_by(Job.id)
+    return list(db.scalars(statement).all())
+
+
+def _start_match_backfill(
+    db: Session,
+    settings: Settings,
+    *,
+    now: datetime = NOW,
+    finish: bool = True,
+    monitored: bool = True,
+) -> tuple[Link, Job]:
+    link = _add_link(db)
+    _add_artist(db, created_at=now - timedelta(days=1), monitored=monitored)
+    db.commit()
+    assert scheduler.tick(db, settings, now) == []
+    job = _artist_match_jobs(db)[0]
+    if finish:
+        job.status = "done"
+        job.finished_at = now
+        db.commit()
+    return link, job
+
+
+def _marker(db: Session) -> SchedulerRun:
+    marker = db.get(SchedulerRun, "artist_match_backfill")
+    assert marker is not None
+    return marker
+
+
+@pytest.mark.parametrize("monitored", [True, False])
+def test_artist_match_initial_backfill_covers_monitored_and_unmonitored(
+    db: Session, match_settings: Settings, monitored: bool
+) -> None:
+    link, job = _start_match_backfill(db, match_settings, finish=False, monitored=monitored)
+    assert job.user_id is None and job.payload == {}
+    assert (job.extra, job.priority, job.status) == ({}, PRIORITY["backfill"], "queued")
+    marker = _marker(db)
+    assert marker.revision == str(link.id)
+    assert (marker.last_run, marker.occurrence) == (NOW, NOW)
+    assert marker.next_run == NOW + timedelta(minutes=1)
+
+
+def test_artist_match_without_account_then_account_added(
+    db: Session, match_settings: Settings
+) -> None:
+    _add_artist(db)
+    db.commit()
+    assert scheduler.tick(db, match_settings, NOW) == []
+    assert db.scalars(select(Job)).all() == []
+    assert db.scalars(select(SchedulerRun)).all() == []
+    link = _add_link(db)
+    db.commit()
+    assert scheduler.tick(db, match_settings, NOW) == []
+    jobs = _artist_match_jobs(db)
+    assert len(jobs) == 1 and jobs[0].extra == {}
+    marker = _marker(db)
+    assert (marker.revision, marker.last_run, marker.occurrence) == (str(link.id), NOW, NOW)
+
+
+def test_artist_match_does_not_requeue_after_completion(
+    db: Session, match_settings: Settings
+) -> None:
+    _start_match_backfill(db, match_settings)
+    assert scheduler.tick(db, match_settings, NOW) == []
+    assert scheduler.tick(db, match_settings, NOW + timedelta(minutes=2)) == []
+    assert len(_artist_match_jobs(db)) == 1
+    marker = _marker(db)
+    assert (marker.last_run, marker.occurrence) == (NOW, NOW)
+
+
+def test_artist_match_skips_when_only_linked_artists(
+    db: Session, match_settings: Settings
+) -> None:
+    link = _add_link(db)
+    _add_artist(db, tidal_id="1001")
+    db.commit()
+    assert scheduler.tick(db, match_settings, NOW) == []
+    assert _artist_match_jobs(db) == []
+    marker = _marker(db)
+    assert marker.revision == str(link.id)
+    assert (marker.last_run, marker.occurrence) == (None, NOW)
+    assert marker.next_run == NOW + timedelta(minutes=1)
+
+
+def test_artist_match_waits_for_import_then_enqueues_incremental_since(
+    db: Session, match_settings: Settings
+) -> None:
+    _start_match_backfill(db, match_settings)
+    later = NOW + timedelta(minutes=2)
+    import_job = Job(kind="import", user_id=None, status="running", payload={}, extra={})
+    db.add(import_job)
+    _add_artist(db, "Imported Artist", created_at=later - timedelta(seconds=30), monitored=False)
+    db.commit()
+    assert scheduler.tick(db, match_settings, later) == []
+    assert len(_artist_match_jobs(db)) == 1
+    marker = _marker(db)
+    assert (marker.last_run, marker.occurrence) == (NOW, NOW)
+    import_job.status = "done"
+    import_job.finished_at = later
+    db.commit()
+    assert scheduler.tick(db, match_settings, later) == []
+    jobs = _artist_match_jobs(db)
+    assert len(jobs) == 2
+    assert (jobs[1].priority, jobs[1].payload, jobs[1].extra) == (
+        PRIORITY["backfill"], {}, {"since": NOW.isoformat()}
+    )
+    db.refresh(marker)
+    assert (marker.last_run, marker.occurrence) == (later, NOW)
+    assert marker.next_run == later + timedelta(minutes=1)
+
+
+def test_artist_match_weekly_full_rescan(
+    db: Session, match_settings: Settings
+) -> None:
+    _start_match_backfill(db, match_settings)
+    day_six = NOW + timedelta(days=6)
+    assert scheduler.tick(db, match_settings, day_six) == []
+    assert len(_artist_match_jobs(db)) == 1
+    day_seven = NOW + timedelta(days=7)
+    assert scheduler.tick(db, match_settings, day_seven) == []
+    jobs = _artist_match_jobs(db)
+    assert len(jobs) == 2 and jobs[1].extra == {}
+    marker = _marker(db)
+    assert (marker.last_run, marker.occurrence) == (day_seven, day_seven)
+
+
+@pytest.mark.parametrize("status", ["queued", "running", "paused"])
+def test_artist_match_active_job_does_not_overwrite_checkpoint(
+    db: Session, match_settings: Settings, status: str
+) -> None:
+    _, active = _start_match_backfill(db, match_settings, finish=False)
+    active.status, active.progress, active.extra = status, 37, {"since": "old-checkpoint"}
+    _add_artist(db, "New Artist", created_at=NOW + timedelta(seconds=30), monitored=False)
+    db.commit()
+    assert scheduler.tick(db, match_settings, NOW + timedelta(minutes=2)) == []
+    assert len(_artist_match_jobs(db)) == 1
+    db.refresh(active)
+    assert (active.status, active.progress, active.extra) == (
+        status, 37, {"since": "old-checkpoint"}
+    )
+    marker = _marker(db)
+    assert (marker.last_run, marker.occurrence) == (NOW, NOW)
+
+
+def test_artist_match_new_shared_account_forces_full_rescan(
+    db: Session, match_settings: Settings
+) -> None:
+    first_link, _ = _start_match_backfill(db, match_settings)
+    first_link_id = first_link.id
+    db.delete(first_link)
+    db.commit()
+    second_link = _add_link(db, secret="second-secret")
+    db.commit()
+    assert second_link.id != first_link_id
+    later = NOW + timedelta(seconds=30)
+    assert scheduler.tick(db, match_settings, later) == []
+    jobs = _artist_match_jobs(db)
+    assert len(jobs) == 2 and jobs[1].extra == {}
+    marker = _marker(db)
+    assert marker.revision == str(second_link.id)
+    assert (marker.last_run, marker.occurrence) == (later, later)
+    assert marker.next_run == later + timedelta(minutes=1)
+
+
+def test_artist_match_paused_import_does_not_starve_previous_artists(
+    db: Session, match_settings: Settings
+) -> None:
+    _add_link(db)
+    db.add(Job(kind="import", user_id=None, status="paused", payload={}, extra={}))
+    _add_artist(db)
+    db.commit()
+    assert scheduler.tick(db, match_settings, NOW) == []
+    jobs = _artist_match_jobs(db)
+    assert len(jobs) == 1 and jobs[0].extra == {}
+    jobs[0].status = "done"
+    db.commit()
+    later = NOW + timedelta(minutes=2)
+    _add_artist(db, "New Artist", created_at=NOW + timedelta(seconds=30), monitored=False)
+    db.commit()
+    assert scheduler.tick(db, match_settings, later) == []
+    jobs = _artist_match_jobs(db)
+    assert [job.extra for job in jobs] == [{}, {"since": NOW.isoformat()}]
+
+
+def test_handler_for_maps_artist_match_to_lazy_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handle(*args: Any) -> None:
+        return None
+
+    module = SimpleNamespace(handle=handle)
+    imported: list[str] = []
+
+    def fake_import(name: str) -> Any:
+        imported.append(name)
+        return module
+
+    monkeypatch.setattr(registry, "importlib", SimpleNamespace(import_module=fake_import))
+    assert registry.handler_for("artist_match") is handle
+    assert imported == ["musicbuddy.jobs.artist_match"]

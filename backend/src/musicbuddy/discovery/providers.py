@@ -45,6 +45,7 @@ from musicbuddy.providers.tidal import (
     TidalNotLinkedError,
     source_for,
 )
+from musicbuddy.providers.tidal.matching import ArtistNameMatch
 
 logger = logging.getLogger(__name__)
 
@@ -539,6 +540,11 @@ class _DeferredTidalProvider:
 
     def resolve_artist(self, name: str, mbid: str | None = None) -> str | None:
         return self._get().resolve_artist(name, mbid)
+
+    def match_artist_name(
+        self, name: str, mbid: str | None = None
+    ) -> ArtistNameMatch:
+        return self._get().match_artist_name(name, mbid)
 
     def similar_artists(
         self, artist_tidal_id: str, limit: int = 50

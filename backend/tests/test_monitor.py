@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
 
 from musicbuddy.core import recycle, settings_store
@@ -29,6 +29,7 @@ from musicbuddy.providers.tidal import (
     TidalNotLinkedError,
     TidalProviderError,
 )
+from musicbuddy.providers.tidal.matching import ArtistNameMatch
 
 
 @pytest.fixture
@@ -1981,3 +1982,289 @@ def test_recycle_purge_keeps_entries_for_active_resync_jobs(
     db.commit()
     monitor.handle(db, second_purge, settings)
     assert not resync_recycled.exists()
+
+
+def _new_sync(
+    db: Session, name: str, *, mbid: str | None = None
+) -> tuple[Artist, Job]:
+    artist = Artist(name=name, mbid=mbid, monitored=True, extra={})
+    db.add(artist)
+    db.flush()
+    job = Job(
+        kind="discography_sync", status="running", claim_token="sync-token",
+        payload={"artist_id": artist.id},
+    )
+    db.add(job)
+    return artist, job
+
+
+def test_artist_name_index_counts_normalized_names_and_high_water(db: Session) -> None:
+    first = Artist(name="  The   Band ", tidal_id="8801", extra={})
+    second = Artist(name="the band", monitored=False, extra={})
+    third = Artist(name="AC/DC", extra={})
+    db.add_all([first, second, third])
+    db.flush()
+    expected_max = max(int(first.id), int(second.id), int(third.id))
+    counts, high_water = monitor.artist_name_index(db)
+    assert counts == {"the band": 2, "ac/dc": 1}
+    assert high_water == expected_max
+
+
+def test_apply_artist_match_assigns_only_tidal_id(db: Session) -> None:
+    artist = Artist(
+        name="Helper Artist", mbid="mbid-helper", monitored=True,
+        policy="albums", owner_id=None, extra={},
+    )
+    db.add(artist)
+    db.commit()
+    artist_id = int(artist.id)
+    status = monitor.apply_artist_match(
+        db, artist_id, "Helper Artist", "mbid-helper",
+        ArtistNameMatch(tidal_id="7201", reason="matched"),
+    )
+    assert status == "matched"
+    db.commit()
+    db.refresh(artist)
+    assert artist.tidal_id == "7201"
+    assert (artist.policy, artist.monitored, artist.owner_id) == ("albums", True, None)
+    assert db.scalars(select(Job)).all() == []
+
+
+@pytest.mark.parametrize(
+    ("expected_name", "expected_mbid", "linked"),
+    [
+        ("Renamed Target", "mbid-stale", None),
+        ("Stale Target", "other-mbid", None),
+        ("Stale Target", "mbid-stale", "existing-id"),
+    ],
+)
+def test_apply_artist_match_returns_changed_for_stale_target(
+    db: Session, expected_name: str, expected_mbid: str, linked: str | None
+) -> None:
+    artist = Artist(name="Stale Target", mbid="mbid-stale", tidal_id=linked, extra={})
+    db.add(artist)
+    db.commit()
+    artist_id = int(artist.id)
+    status = monitor.apply_artist_match(
+        db, artist_id, expected_name, expected_mbid,
+        ArtistNameMatch(tidal_id="7202", reason="matched"),
+    )
+    assert status == "changed"
+    assert db.get(Artist, artist_id).tidal_id == linked
+
+
+def test_apply_artist_match_returns_changed_for_missing_target(db: Session) -> None:
+    artist = Artist(name="Deleted Target", extra={})
+    db.add(artist)
+    db.flush()
+    artist_id = int(artist.id)
+    db.delete(artist)
+    db.commit()
+    status = monitor.apply_artist_match(
+        db, artist_id, "Deleted Target", None,
+        ArtistNameMatch(tidal_id="7203", reason="matched"),
+    )
+    assert status == "changed"
+
+
+def test_apply_artist_match_refuses_new_duplicate_above_index_high_water(
+    db: Session,
+) -> None:
+    artist = Artist(name="Indexed Artist", monitored=True, extra={})
+    db.add(artist)
+    db.commit()
+    artist_id = int(artist.id)
+    name_index = monitor.artist_name_index(db)
+    db.add(Artist(name="  indexed   artist ", monitored=False, extra={}))
+    db.commit()
+    status = monitor.apply_artist_match(
+        db, artist_id, artist.name, None,
+        ArtistNameMatch(tidal_id="7206", reason="matched"), name_index=name_index,
+    )
+    assert status == "local_duplicate"
+    assert db.get(Artist, artist_id).tidal_id is None
+
+
+def test_apply_artist_match_unique_race_returns_held_without_aborting_outer_work(
+    db: Session, database_url: str
+) -> None:
+    artist = Artist(name="Race Target", extra={})
+    unrelated = Artist(name="Unrelated", extra={})
+    db.add_all([artist, unrelated])
+    db.commit()
+    artist_id = int(artist.id)
+    unrelated_id = int(unrelated.id)
+    engine = create_engine_from_url(database_url)
+    factory = make_session_factory(engine)
+    inserted = {"done": False}
+
+    def insert_holder(session: Session, flush_context: Any, instances: Any) -> None:
+        del flush_context, instances
+        if session is not db or inserted["done"]:
+            return
+        inserted["done"] = True
+        with factory() as other:
+            other.add(Artist(name="Race Holder", tidal_id="7208", extra={}))
+            other.commit()
+
+    event.listen(Session, "before_flush", insert_holder)
+    try:
+        status = monitor.apply_artist_match(
+            db, artist_id, "Race Target", None,
+            ArtistNameMatch(tidal_id="7208", reason="matched"),
+        )
+    finally:
+        event.remove(Session, "before_flush", insert_holder)
+        engine.dispose()
+    assert status == "held"
+    assert db.get(Artist, artist_id).tidal_id is None
+    row = db.get(Artist, unrelated_id)
+    assert row is not None
+    row.name = "Unrelated Updated"
+    db.commit()
+    db.expire_all()
+    assert db.get(Artist, artist_id).tidal_id is None
+    assert db.scalar(select(Artist.id).where(Artist.tidal_id == "7208")) is not None
+    assert db.get(Artist, unrelated_id).name == "Unrelated Updated"
+
+
+def test_discography_sync_skips_local_duplicate_without_mbid(
+    db: Session, settings_factory: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = settings_factory()
+    artist, job = _new_sync(db, "No Mbid Sync")
+    db.add(Artist(name="no mbid sync", monitored=False, extra={}))
+    db.commit()
+    fake = FakeSourceProvider(artists=[{"id": "7210", "name": "No Mbid Sync"}])
+    monkeypatch.setattr(monitor, "source_for", lambda db_arg, settings_arg: fake)
+    monitor.handle(db, job, settings)
+    db.refresh(artist)
+    db.refresh(job)
+    assert artist.tidal_id is None
+    assert job.extra.get("warnings") == [
+        "Skipped TIDAL artist id assignment: name matches multiple library artists"
+    ]
+
+
+@pytest.mark.parametrize("reserve", ["target", "same_tid"])
+def test_discography_sync_skips_pending_approval_match(
+    db: Session, settings_factory: Any, monkeypatch: pytest.MonkeyPatch, reserve: str
+) -> None:
+    settings = settings_factory()
+    artist, job = _new_sync(db, "Pending Sync Artist")
+    if reserve == "target":
+        pending = Job(
+            kind="monitor_artist", status="pending_approval",
+            payload={"artist_id": artist.id}, extra={},
+        )
+    else:
+        pending = Job(
+            kind="monitor_artist", status="pending_approval",
+            payload={"artist_id": 999999},
+            extra={"artist_add": {"name": "Pending Other", "tidal_id": "7211"}},
+        )
+    db.add(pending)
+    db.commit()
+    fake = FakeSourceProvider(artists=[{"id": "7211", "name": "Pending Sync Artist"}])
+    monkeypatch.setattr(monitor, "source_for", lambda db_arg, settings_arg: fake)
+    monitor.handle(db, job, settings)
+    db.refresh(artist)
+    db.refresh(job)
+    assert artist.tidal_id is None
+    assert job.extra.get("warnings") is None
+
+
+def test_discography_sync_skips_when_manual_link_wins_after_match(
+    db: Session, database_url: str, settings_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = settings_factory()
+    today = utcnow().date()
+    artist, job = _new_sync(db, "Manual Win Artist")
+    artist_id = int(artist.id)
+    db.commit()
+    engine = create_engine_from_url(database_url)
+    factory = make_session_factory(engine)
+
+    class ManualWinsSource(FakeSourceProvider):
+        def match_artist_name(self, name: str, mbid: str | None = None) -> ArtistNameMatch:
+            result = super().match_artist_name(name, mbid)
+            with factory() as other:
+                row = other.get(Artist, artist_id)
+                assert row is not None
+                row.tidal_id = "manual-id"
+                other.commit()
+            return result
+
+    fake = ManualWinsSource(
+        artists=[{"id": "7212", "name": "Manual Win Artist"}],
+        albums=[
+            _album("7220", "Stale Candidate Album", artist_id="7212", date=today.isoformat())
+        ],
+    )
+    monkeypatch.setattr(monitor, "source_for", lambda db_arg, settings_arg: fake)
+    try:
+        monitor.handle(db, job, settings)
+    finally:
+        engine.dispose()
+    db.expire_all()
+    assert db.get(Artist, artist_id).tidal_id == "manual-id"
+    assert db.scalars(select(Release)).all() == []
+    assert db.scalars(select(Album)).all() == []
+
+
+@pytest.mark.parametrize(
+    ("reason", "tidal_id", "warning"),
+    [
+        (
+            "incomplete",
+            None,
+            "Skipped TIDAL artist id assignment: incomplete TIDAL search; "
+            "link the artist manually",
+        ),
+        (
+            "conflict",
+            "7213",
+            "Skipped TIDAL artist id assignment: MBID conflict; link the artist "
+            "manually",
+        ),
+    ],
+)
+def test_discography_sync_warns_for_incomplete_and_conflict_matches(
+    db: Session, settings_factory: Any, monkeypatch: pytest.MonkeyPatch,
+    reason: str, tidal_id: str | None, warning: str,
+) -> None:
+    settings = settings_factory()
+    artist, job = _new_sync(db, "Reason Artist", mbid="reason-mbid")
+    db.commit()
+
+    class ReasonSource(FakeSourceProvider):
+        def match_artist_name(self, name: str, mbid: str | None = None) -> ArtistNameMatch:
+            del name, mbid
+            return ArtistNameMatch(tidal_id=tidal_id, reason=reason)
+
+    source = ReasonSource(albums=[])
+    monkeypatch.setattr(monitor, "source_for", lambda db_arg, settings_arg: source)
+    monitor.handle(db, job, settings)
+    db.refresh(artist)
+    db.refresh(job)
+    assert artist.tidal_id is None
+    assert job.extra.get("warnings") == [warning]
+
+
+def test_discography_sync_propagates_provider_blocked_from_artist_match(
+    db: Session, settings_factory: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = settings_factory()
+    _, job = _new_sync(db, "Blocked Match Artist")
+    db.commit()
+
+    class BlockedMatchSource(FakeSourceProvider):
+        def match_artist_name(self, name: str, mbid: str | None = None) -> ArtistNameMatch:
+            del name, mbid
+            raise ProviderBlocked("tidal", utcnow() + timedelta(hours=1))
+
+    source = BlockedMatchSource(albums=[])
+    monkeypatch.setattr(monitor, "source_for", lambda db_arg, settings_arg: source)
+    with pytest.raises(ProviderBlocked):
+        monitor.handle(db, job, settings)

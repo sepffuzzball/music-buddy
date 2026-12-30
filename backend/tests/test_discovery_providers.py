@@ -54,6 +54,7 @@ from musicbuddy.providers.tidal import (
     encode_tokens,
     personal_link_key,
 )
+from musicbuddy.providers.tidal.matching import ArtistNameMatch
 
 FIXTURES = Path(__file__).parent / "fixtures" / "discovery"
 
@@ -340,8 +341,10 @@ class _FakeTidalSession:
         assert artist_id == self._artist.id
         return self._artist
 
-    def search(self, query: str, models: Any = None) -> Any:
-        del models
+    def search(
+        self, query: str, models: Any = None, limit: int = 50, offset: int = 0
+    ) -> Any:
+        del models, limit, offset
         self.search_calls.append(query)
         if self._search_error is not None:
             raise self._search_error
@@ -503,6 +506,51 @@ def test_tidal_resolve_artist_prefers_mbid_and_requires_exact_name() -> None:
         TidalSourceProvider(top_match_session).resolve_artist("Seed Artist", None)
         == "2"
     )
+
+
+def test_tidal_resolve_artist_name_fallback_rejects_duplicate_and_truncated_names() -> None:
+    duplicate_provider = TidalSourceProvider(
+        _FakeTidalSession(
+            search_result={
+                "artists": [
+                    SimpleNamespace(id="2", name="Seed Artist"),
+                    SimpleNamespace(id="4", name="Seed  Artist"),
+                ]
+            }
+        )
+    )
+    assert duplicate_provider.resolve_artist("Seed Artist", None) is None
+    assert duplicate_provider.match_artist_name(
+        "Seed Artist", None
+    ) == ArtistNameMatch(None, "ambiguous")
+
+    later_unique = TidalSourceProvider(
+        _FakeTidalSession(
+            search_result={
+                "artists": [
+                    SimpleNamespace(id="1", name="Other"),
+                    SimpleNamespace(id="2", name="Seed Artist"),
+                ]
+            }
+        )
+    )
+    assert later_unique.resolve_artist("Seed Artist", None) is None
+    assert later_unique.match_artist_name("Seed Artist", None) == ArtistNameMatch(
+        "2", "matched"
+    )
+
+    rows = [
+        SimpleNamespace(id=str(index + 1), name=f"Other {index}")
+        for index in range(299)
+    ]
+    rows.append(SimpleNamespace(id="900", name="Seed Artist"))
+    truncated_provider = TidalSourceProvider(
+        _FakeTidalSession(search_result={"artists": rows})
+    )
+    assert truncated_provider.resolve_artist("Seed Artist", None) is None
+    assert truncated_provider.match_artist_name(
+        "Seed Artist", None
+    ) == ArtistNameMatch(None, "incomplete")
 
 
 class _FakeFavoritesApi:

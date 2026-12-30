@@ -28,6 +28,9 @@ from musicbuddy.api.library import (
 )
 from musicbuddy.api.monitor import _release_cover
 from musicbuddy.core import approvals, settings_store
+from musicbuddy.core.approvals import (
+    is_artist_tidal_unique_violation as _is_artist_tidal_unique_violation,
+)
 from musicbuddy.core.artwork import album_cover_url
 from musicbuddy.core.config import Settings
 from musicbuddy.core.security import utcnow
@@ -670,17 +673,6 @@ def _is_lock_timeout_error(exc: DBAPIError) -> bool:
         getattr(original, attribute, None) in ("55P03", "57014")
         for attribute in ("sqlstate", "pgcode")
     )
-
-
-def _is_artist_tidal_unique_violation(exc: IntegrityError) -> bool:
-    original = getattr(exc, "orig", None)
-    sqlstate = getattr(original, "sqlstate", None)
-    if sqlstate is None:
-        sqlstate = getattr(original, "pgcode", None)
-    if sqlstate != "23505":
-        return False
-    diag = getattr(original, "diag", None)
-    return getattr(diag, "constraint_name", None) == "uq_artists_tidal_id"
 
 
 def _check_artist_tidal_link(

@@ -37,7 +37,13 @@ from musicbuddy.core.fetch import FetchRejected, fetch_bytes, stream_to_file
 from musicbuddy.core.limiter import Throttle
 from musicbuddy.core.security import decrypt_secret, encrypt_secret, utcnow
 from musicbuddy.db.music import Link
-from musicbuddy.listening.rules import normalize_text
+from musicbuddy.providers.tidal.matching import (
+    ARTIST_SEARCH_LIMIT,
+    ArtistNameMatch,
+    artist_page,
+    artist_search_query,
+    match_artist_rows,
+)
 
 DOWNLOAD_LINK_KEY = "tidal:download"
 PERSONAL_LINK_PREFIX = "tidal:personal:"
@@ -138,6 +144,10 @@ class SourceProvider(Protocol):
     ) -> None: ...
 
     def resolve_artist(self, name: str, mbid: str | None = None) -> str | None: ...
+
+    def match_artist_name(
+        self, name: str, mbid: str | None = None
+    ) -> ArtistNameMatch: ...
 
     def similar_artists(
         self, artist_tidal_id: str, limit: int = 50
@@ -1549,55 +1559,91 @@ class TidalSourceProvider:
         finally:
             self._persist_changes()
 
-    def resolve_artist(self, name: str, mbid: str | None = None) -> str | None:
-        """Resolve an artist name (and optional MBID) to a TIDAL artist id."""
-        query = name.strip()
-        if not query:
-            return None
-
+    def _search_artist_result(self, query: str) -> Any:
         def operation() -> Any:
-            try:
-                return self._session.search(query, models=[Artist])
-            except TypeError:
-                return self._session.search(query)
+            request = getattr(self._session, "request", None)
+            request_get = getattr(request, "request", None)
+            convert_type = getattr(self._session, "convert_type", None)
+            if callable(request_get) and callable(convert_type):
+                # Raw search metadata keeps artists.totalNumberOfItems and topHit,
+                # which pinned Session.search discards from its mapped result.
+                response = request_get(
+                    "GET",
+                    "search",
+                    params={
+                        "query": query,
+                        "limit": ARTIST_SEARCH_LIMIT,
+                        "offset": 0,
+                        "types": convert_type(Artist, "type"),
+                    },
+                )
+                return response.json()
+            return self._session.search(
+                query,
+                models=[Artist],
+                limit=ARTIST_SEARCH_LIMIT,
+                offset=0,
+            )
 
         try:
             try:
-                result = self._call(operation, reraise_not_found=True)
+                return self._call(operation, reraise_not_found=True)
             except ObjectNotFound:
                 return None
         finally:
             self._persist_changes()
-        if isinstance(result, Mapping):
-            raw_artists = result.get("artists") or []
-        elif isinstance(result, list):
-            raw_artists = result
-        else:
-            raw_artists = []
-        candidates: list[tuple[str, str, str]] = []
-        for item in raw_artists:
-            artist_id = _text(_mget(item, "id", "")).strip()
-            if not artist_id:
-                continue
-            candidate_name = _text(
-                _mget(item, "name", None) or _mget(item, "title", None)
-            ).strip()
-            candidate_mbid = _text(
-                _mget(item, "mbid", None) or _mget(item, "artist_mbid", None)
-            ).strip()
-            candidates.append((artist_id, candidate_name, candidate_mbid))
+
+    def match_artist_name(
+        self, name: str, mbid: str | None = None
+    ) -> ArtistNameMatch:
+        """Safely match all exact-name artist results to one valid TIDAL id."""
+        query = artist_search_query(name)
+        if not query:
+            return ArtistNameMatch(None, "no_match")
+        page = artist_page(self._search_artist_result(query))
+        if page is None:
+            return ArtistNameMatch(None, "incomplete")
+        return match_artist_rows(
+            page.rows,
+            name,
+            mbid,
+            top_hits=page.top_hits,
+            truncated=page.truncated,
+        )
+
+    def resolve_artist(self, name: str, mbid: str | None = None) -> str | None:
+        """Resolve an artist name (and optional MBID) to a TIDAL artist id."""
+        query = artist_search_query(name)
+        if not query:
+            return None
+        page = artist_page(self._search_artist_result(query))
+        if page is None:
+            return None
         wanted_mbid = (mbid or "").strip().lower()
         if wanted_mbid:
-            for artist_id, _candidate_name, candidate_mbid in candidates:
+            for item in page.rows:
+                artist_id = _text(_mget(item, "id", "")).strip()
+                if not artist_id:
+                    continue
+                candidate_mbid = _text(
+                    _mget(item, "mbid", None) or _mget(item, "artist_mbid", None)
+                ).strip()
                 if candidate_mbid.lower() == wanted_mbid:
                     return artist_id
-        wanted_name = normalize_text(query)
-        if not wanted_name or not candidates:
+        if not page.rows:
             return None
-        top_id, top_name, _top_mbid = candidates[0]
-        if normalize_text(top_name) == wanted_name:
-            return top_id
-        return None
+        match = match_artist_rows(
+            page.rows,
+            name,
+            mbid,
+            top_hits=page.top_hits,
+            require_top=True,
+            strict_ids=False,
+            truncated=page.truncated,
+        )
+        if match.reason != "matched":
+            return None
+        return match.tidal_id
 
     def similar_artists(
         self, artist_tidal_id: str, limit: int = 50

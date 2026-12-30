@@ -10,12 +10,13 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from sqlalchemy import select, text, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from musicbuddy.calendar import polling, singles, sources
-from musicbuddy.core import recycle
+from musicbuddy.core import approvals, recycle
 from musicbuddy.core.config import Settings
 from musicbuddy.core.limiter import ProviderBlocked
 from musicbuddy.core.notify import notify
@@ -40,6 +41,7 @@ from musicbuddy.providers.musicbrainz import (
     provider_for as musicbrainz_provider_for,
 )
 from musicbuddy.providers.tidal import SourceProvider, TidalProviderError, source_for
+from musicbuddy.providers.tidal.matching import ArtistNameMatch, artist_name_key
 
 _URL_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://|/)[^\s\"'<>]+")
 _USERINFO_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@")
@@ -103,6 +105,112 @@ def _fresh_artist(db: Session, artist_id: int) -> Artist | None:
         .where(Artist.id == artist_id)
         .execution_options(populate_existing=True)
     )
+
+
+def artist_name_index(db: Session) -> tuple[dict[str, int], int]:
+    """Count normalized library artist names and track the highest artist id."""
+    counts: dict[str, int] = {}
+    high_water = 0
+    rows = db.execute(select(Artist.id, Artist.name)).all()
+    for raw_id, name in rows:
+        artist_id = int(raw_id)
+        key = artist_name_key(name)
+        counts[key] = counts.get(key, 0) + 1
+        if artist_id > high_water:
+            high_water = artist_id
+    return counts, high_water
+
+
+def apply_artist_match(
+    db: Session,
+    artist_id: int,
+    expected_name: str,
+    expected_mbid: str | None,
+    match: ArtistNameMatch,
+    *,
+    name_index: tuple[dict[str, int], int] | None = None,
+) -> str:
+    """Apply one high-confidence artist name match without committing."""
+    if match.reason != "matched":
+        return str(match.reason)
+    raw_tidal_id = match.tidal_id
+    tidal_id = raw_tidal_id.strip() if isinstance(raw_tidal_id, str) else ""
+    wanted_key = artist_name_key(expected_name)
+    if not tidal_id or not wanted_key:
+        return "no_match"
+
+    lock_artist(db, artist_id)
+    approvals.lock_artist_identity(db, expected_name, tidal_id)
+    artist = db.execute(
+        select(Artist)
+        .where(Artist.id == artist_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if (
+        artist is None
+        or artist.name != expected_name
+        or artist.mbid != expected_mbid
+        or artist.tidal_id is not None
+    ):
+        return "changed"
+
+    holder = db.scalar(
+        select(Artist.id)
+        .where(Artist.tidal_id == tidal_id, Artist.id != artist_id)
+        .limit(1)
+    )
+    if holder is not None:
+        return "held"
+
+    supplied_index = name_index is not None
+    if name_index is None:
+        counts, high_water = artist_name_index(db)
+    else:
+        counts, high_water = name_index
+    matching_count = counts.get(wanted_key, 0)
+    if supplied_index and artist_id > high_water:
+        matching_count += 1
+    if matching_count > 1:
+        return "local_duplicate"
+    if supplied_index:
+        newer_names = db.scalars(
+            select(Artist.name).where(
+                Artist.id > high_water, Artist.id != artist_id
+            )
+        ).all()
+        if any(artist_name_key(name) == wanted_key for name in newer_names):
+            return "local_duplicate"
+
+    pending = db.scalar(
+        select(Job.id)
+        .where(
+            Job.kind == approvals.MONITOR_ARTIST_KIND,
+            Job.status == approvals.PENDING_APPROVAL,
+            or_(
+                func.jsonb_extract_path_text(Job.payload, "artist_id")
+                == str(artist_id),
+                func.jsonb_extract_path_text(
+                    Job.extra, "artist_add", "tidal_id"
+                )
+                == tidal_id,
+            ),
+        )
+        .limit(1)
+    )
+    if pending is not None:
+        return "pending"
+
+    try:
+        with db.begin_nested():
+            artist.tidal_id = tidal_id
+            db.flush()
+    except IntegrityError as exc:
+        if not approvals.is_artist_tidal_unique_violation(exc):
+            raise
+        db.expire(artist, ["tidal_id"])
+        return "held"
+    return "matched"
 
 
 def _find_release(
@@ -597,61 +705,57 @@ def run_discography_sync(
         tidal_artist_id = artist.tidal_id
         if not tidal_artist_id:
             try:
-                results = source.search(artist.name)
+                match = source.match_artist_name(artist.name, artist.mbid)
             except ProviderBlocked:
                 raise
             except Exception:
-                results = {}
-            if isinstance(results, dict):
-                wanted_name = sources.normalize_title(artist.name)
-                candidates = [
-                    candidate
-                    for candidate in results.get("artists") or []
-                    if isinstance(candidate, dict)
-                    and sources.normalize_title(candidate.get("name")) == wanted_name
-                ]
-                if len(candidates) > 1:
+                match = None
+            if match is not None:
+                status = apply_artist_match(
+                    db,
+                    int(artist.id),
+                    artist.name,
+                    artist.mbid,
+                    match,
+                )
+                if status == "matched":
+                    assigned_tidal_id = (match.tidal_id or "").strip()
+                    _heartbeat(db, job)
+                    _lock_artist(db, artist_id)
+                    artist = _fresh_artist(db, artist_id)
+                    if (
+                        artist is None
+                        or not artist.monitored
+                        or artist.tidal_id != assigned_tidal_id
+                    ):
+                        return result
+                    tidal_artist_id = assigned_tidal_id
+                elif status == "ambiguous":
                     _record_warning(job, "ambiguous TIDAL artist name")
-                elif len(candidates) == 1:
-                    candidate = candidates[0]
-                    raw_candidate_id = candidate.get("id")
-                    if raw_candidate_id:
-                        candidate_id = str(raw_candidate_id)
-                        holder = db.scalar(
-                            select(Artist.id)
-                            .where(
-                                Artist.tidal_id == candidate_id,
-                                Artist.id != artist.id,
-                            )
-                            .limit(1)
-                        )
-                        if holder is not None:
-                            _record_warning(
-                                job,
-                                "Skipped TIDAL artist id assignment: another "
-                                "library artist already has that TIDAL id",
-                            )
-                        elif artist.mbid:
-                            matching_names = sum(
-                                1
-                                for row_name in db.scalars(
-                                    select(Artist.name)
-                                ).all()
-                                if sources.normalize_title(row_name)
-                                == wanted_name
-                            )
-                            if matching_names > 1:
-                                _record_warning(
-                                    job,
-                                    "Skipped TIDAL artist id assignment: name "
-                                    "matches multiple library artists",
-                                )
-                            else:
-                                tidal_artist_id = candidate_id
-                                artist.tidal_id = candidate_id
-                        else:
-                            tidal_artist_id = candidate_id
-                            artist.tidal_id = candidate_id
+                elif status == "local_duplicate":
+                    _record_warning(
+                        job,
+                        "Skipped TIDAL artist id assignment: name "
+                        "matches multiple library artists",
+                    )
+                elif status == "held":
+                    _record_warning(
+                        job,
+                        "Skipped TIDAL artist id assignment: another "
+                        "library artist already has that TIDAL id",
+                    )
+                elif status == "incomplete":
+                    _record_warning(
+                        job,
+                        "Skipped TIDAL artist id assignment: incomplete TIDAL "
+                        "search; link the artist manually",
+                    )
+                elif status == "conflict":
+                    _record_warning(
+                        job,
+                        "Skipped TIDAL artist id assignment: MBID conflict; "
+                        "link the artist manually",
+                    )
         if not tidal_artist_id:
             return result
 
@@ -1288,4 +1392,10 @@ def handle(db: Session, job: Job, settings: Settings) -> None:
     db.commit()
 
 
-__all__ = ["MonitorJobError", "fill_album_cover_if_empty", "handle"]
+__all__ = [
+    "MonitorJobError",
+    "apply_artist_match",
+    "artist_name_index",
+    "fill_album_cover_if_empty",
+    "handle",
+]

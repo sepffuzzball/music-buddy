@@ -239,6 +239,17 @@ needed to match the artist.
 
 ### Match on TIDAL (admin)
 
+MusicBuddy can link unlinked library artists automatically; no re-import or
+monitoring is needed. With the shared download account linked, it runs a
+system job called `Match artists on TIDAL`: once at the initial check, about a
+minute after an import adds artists, and in weekly retry passes. You can see
+its runs on `Jobs`. It links only when the name matches exactly one TIDAL
+artist, ignoring case and extra spaces but not punctuation, accents or
+suffixes. If two TIDAL artists are called `The Echoes`, results look
+incomplete (TIDAL shows up to 300), or other details conflict, it leaves the
+artist for manual matching. This job changes no files or existing links,
+doesn't activate artists or start downloads, and leaves monitoring alone.
+
 Use `Match on TIDAL` to link an unlinked library artist to the right TIDAL
 artist without changing the local artist. It opens an editable search
 prefilled with the artist's name. Select a TIDAL artist, review its TIDAL ID
@@ -449,8 +460,10 @@ titled `Couldn't add <name>`.
 
 `Import library` scans the configured music folder and matches files to
 MusicBrainz. Matches below the `Review threshold` (default 0.9) go to `Review`.
-Oversized numeric tags (track and disc numbers, year) are ignored. The job
-appears on `Jobs` and can be paused or resumed there.
+Oversized numeric tags (track and disc numbers, year) are ignored. Newly
+created artists without a TIDAL link are picked up for automatic TIDAL
+matching by the scheduler about once a minute. The job appears on `Jobs` and
+can be paused or resumed there.
 
 ## Downloads
 
@@ -641,7 +654,8 @@ auto-add settings in the dialog `Discovery for <name>`.
 
 `Jobs` lists "Background work: imports, downloads, syncs and clean-up. Pause,
 resume, retry or cancel as needed." Jobs include imports, downloads, admin
-re-syncs and scheduled work, with status (`Queued`, `Paused`, `Waiting for approval`,
+re-syncs, the system metadata job `Match artists on TIDAL` and scheduled work,
+with status (`Queued`, `Paused`, `Waiting for approval`,
 `Failed`, `Cancelled`, `Rejected`, `Done`), progress percentage while running,
 `Attempts`, errors, and actions such as Pause, Resume, Retry and Cancel.
 Empty state: `No jobs yet` ("Imports, downloads and scheduled work show up
