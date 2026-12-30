@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from concurrent.futures import Executor, Future
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import ANY, Mock
 
 import anyio
 import httpx
@@ -90,27 +92,34 @@ async def test_readyz_times_out_to_503_when_database_check_hangs(
     from musicbuddy import main as main_module
 
     app = create_app(settings_factory())
-
-    def slow_ready(engine: Any) -> tuple[bool, bool]:
-        del engine
-        time.sleep(0.3)
-        return True, True
-
-    monkeypatch.setattr(main_module, "check_ready", slow_ready)
+    pending: Future[tuple[bool, bool]] = Future()
+    pending.set_running_or_notify_cancel()
+    executor = Mock(spec=Executor)
+    executor.submit.return_value = pending
+    spy_asyncio = Mock(wraps=asyncio)
+    monkeypatch.setattr(main_module, "_readiness_executor", lambda: executor)
+    monkeypatch.setattr(main_module, "asyncio", spy_asyncio)
     monkeypatch.setattr(main_module, "READINESS_CHECK_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(main_module, "_READYZ_WARNING_TIMES", {})
-    with caplog.at_level("WARNING", logger="musicbuddy.main"):
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(
-            transport=transport, base_url="http://test"
-        ) as client:
-            started = time.monotonic()
-            response = await client.get("/readyz")
-            elapsed = time.monotonic() - started
+    try:
+        with caplog.at_level("WARNING", logger="musicbuddy.main"):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                # Outer deadlock guard, not a latency threshold.
+                async with asyncio.timeout(5.0):
+                    response = await client.get("/readyz")
+    finally:
+        assert pending.running()
+        pending.set_result((True, True))
     assert response.status_code == 503
     assert response.json()["database"] is False
     assert response.json()["migrations"] is False
-    assert elapsed < 0.25
+    executor.submit.assert_called_once_with(
+        main_module.check_ready, app.state.readiness_engine
+    )
+    spy_asyncio.wait_for.assert_called_once_with(ANY, timeout=0.05)
     messages = [
         record.getMessage()
         for record in caplog.records
